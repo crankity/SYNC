@@ -70,6 +70,7 @@ Pass `--no-install` to skip the check.
 
 - **⚙** (top right): settings. Record/Stop, Retry save, capture protection, always on top, practice-only mode, scroll speed, visual offset, opacity, demo, and the replays folder.
 - **Ctrl+Shift+R**: arm or stop recording.
+- **Shape** (⚙): switches the notes and receptor between **Circle**, **Arrow** (up arrows falling into an arrow outline) and **Line** (flat bars falling onto a hit line across the lane, like osu!mania). It's saved between launches. `--shape=circle|arrow|line` overrides it at launch.
 - SYNC doesn't appear on the taskbar or in Alt+Tab. Use **Ctrl+Shift+H** to bring it back, or **✕** to quit.
 - With *Always on top* on, SYNC re-asserts itself above other windows four times a second, so a game going fullscreen doesn't bury it. It doesn't steal focus while doing this. This works with Geometry Dash's borderless or windowed fullscreen. True exclusive fullscreen can't be covered by any normal window.
 - Drag the lane to move it. Drag the bottom-right corner to resize.

@@ -25,8 +25,10 @@ namespace Sync
         private static void Main(string[] args)
         {
             bool demo = false, visible = false, installOnly = false, skipInstall = false;
+            string shapeArg = null;
             foreach (var a in args)
             {
+                if (a.StartsWith("--shape=")) { shapeArg = a.Substring(8); continue; }
                 if (a == "--demo") demo = true;
                 else if (a == "--visible") visible = true;          // start with capture protection off
                 else if (a == "--install-bridge") installOnly = true; // elevated helper run
@@ -47,6 +49,8 @@ namespace Sync
 
             var settings = Settings.Load();
             if (visible) settings.HideFromCapture = false;
+            NoteShape shape;
+            if (shapeArg != null && Enum.TryParse(shapeArg, true, out shape)) settings.Shape = shape;
             Application.Run(new OverlayForm(settings, demo, startupMessage));
         }
 

@@ -251,6 +251,14 @@ namespace Sync
             el.CheckedChanged += delegate { settings.ShowEarlyLate = el.Checked; };
             flow.Controls.Add(el);
 
+            var shape = MakeButton(ShapeLabel());
+            shape.Click += delegate
+            {
+                settings.Shape = (NoteShape)(((int)settings.Shape + 1) % 3); // Circle -> Arrow -> Line
+                shape.Text = ShapeLabel();
+            };
+            flow.Controls.Add(shape);
+
             AddSlider(flow, "Scroll time", 250, 2000, settings.ScrollMs, "ms", delegate(int v) { settings.ScrollMs = v; });
             AddSlider(flow, "Visual offset", -200, 200, settings.VisualOffsetMs, "ms", delegate(int v) { settings.VisualOffsetMs = v; });
             AddSlider(flow, "Opacity", 20, 100, settings.OpacityPercent, "%", delegate(int v) { settings.OpacityPercent = v; Opacity = v / 100.0; });
@@ -302,6 +310,16 @@ namespace Sync
             };
             flow.Controls.Add(help);
             return panel;
+        }
+
+        private string ShapeLabel()
+        {
+            switch (settings.Shape)
+            {
+                case NoteShape.Arrow: return "Shape: ▲ Arrow";
+                case NoteShape.Line: return "Shape: ━ Line";
+                default: return "Shape: ● Circle";
+            }
         }
 
         private delegate void IntSetter(int v);

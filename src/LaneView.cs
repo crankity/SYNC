@@ -131,14 +131,14 @@ namespace Sync
                     float bodyBottom = hit ? Math.Min(yHead, receptorY) : yHead;
                     if (bodyBottom > yTail)
                     {
-                        float bw = r * 1.25f;
+                        float bw = HoldWidth(r);
                         var body = new RectangleF(cx - bw / 2, yTail, bw, bodyBottom - yTail);
-                        using (var path = Rounded(body, bw / 2)) g.FillPath(miss ? holdMissBrush : holdBrush, path);
+                        using (var path = Rounded(body, Math.Min(bw / 2, 10))) g.FillPath(miss ? holdMissBrush : holdBrush, path);
                     }
                 }
 
                 if (hit) continue; // hit heads disappear like osu!
-                g.FillEllipse(miss ? missBrush : noteBrush, cx - r, yHead - r, r * 2, r * 2);
+                FillShape(g, miss ? missBrush : noteBrush, cx, yHead, r);
             }
         }
 
@@ -146,17 +146,93 @@ namespace Sync
         {
             bool held = session.JumpHeld;
             scratch.Color = held ? Color.FromArgb(70, 255, 255, 255) : Color.FromArgb(14, 14, 18);
-            g.FillEllipse(scratch, cx - r, y - r, r * 2, r * 2);
+            FillShape(g, scratch, cx, y, r);
 
             double since = session.Now - session.LastJudgeAt;
             if (session.LastJudge != Judgement.None && session.LastJudge != Judgement.Miss && since < 0.15)
             {
                 int a = (int)(160 * (1 - since / 0.15));
                 scratch.Color = Color.FromArgb(Math.Max(0, a), JudgeColor(session.LastJudge));
-                g.FillEllipse(scratch, cx - r, y - r, r * 2, r * 2);
+                FillShape(g, scratch, cx, y, r);
             }
             using (var pen = new Pen(held ? Color.White : Color.FromArgb(225, 225, 235), held ? 4.5f : 3.5f))
-                g.DrawEllipse(pen, cx - r + 2, y - r + 2, r * 2 - 4, r * 2 - 4);
+            {
+                pen.LineJoin = LineJoin.Round;
+                OutlineShape(g, pen, cx, y, r);
+            }
+        }
+
+        // ---------------- Note / receptor shapes ----------------
+
+        // Up arrow in a unit box centred on (0,0): head on top, shaft below.
+        private static readonly PointF[] ArrowPoints =
+        {
+            new PointF(0f, -1f), new PointF(1f, 0.05f), new PointF(0.42f, 0.05f), new PointF(0.42f, 1f),
+            new PointF(-0.42f, 1f), new PointF(-0.42f, 0.05f), new PointF(-1f, 0.05f)
+        };
+        private readonly PointF[] arrowScratch = new PointF[7];
+
+        private PointF[] Arrow(float cx, float y, float r)
+        {
+            for (int i = 0; i < ArrowPoints.Length; i++)
+                arrowScratch[i] = new PointF(cx + ArrowPoints[i].X * r, y + ArrowPoints[i].Y * r);
+            return arrowScratch;
+        }
+
+        // Line notes: a flat bar across most of the lane.
+        private RectangleF Bar(float cx, float y, float r)
+        {
+            float w = Math.Min(Width * 0.84f, r * 3.4f);
+            float h = Math.Max(9f, r * 0.36f);
+            return new RectangleF(cx - w / 2, y - h / 2, w, h);
+        }
+
+        private float HoldWidth(float r)
+        {
+            switch (settings.Shape)
+            {
+                case NoteShape.Arrow: return r * 0.84f;              // matches the arrow shaft
+                case NoteShape.Line: return Bar(0, 0, r).Width * 0.55f;
+                default: return r * 1.25f;
+            }
+        }
+
+        private void FillShape(Graphics g, Brush b, float cx, float y, float r)
+        {
+            switch (settings.Shape)
+            {
+                case NoteShape.Arrow:
+                    g.FillPolygon(b, Arrow(cx, y, r));
+                    break;
+                case NoteShape.Line:
+                    var bar = Bar(cx, y, r);
+                    using (var p = Rounded(bar, bar.Height / 2)) g.FillPath(b, p);
+                    break;
+                default:
+                    g.FillEllipse(b, cx - r, y - r, r * 2, r * 2);
+                    break;
+            }
+        }
+
+        private void OutlineShape(Graphics g, Pen pen, float cx, float y, float r)
+        {
+            switch (settings.Shape)
+            {
+                case NoteShape.Arrow:
+                    g.DrawPolygon(pen, Arrow(cx, y, r - 2));
+                    break;
+                case NoteShape.Line:
+                    // Hit line across the lane; notes land on it exactly on time.
+                    float margin = 6;
+                    g.DrawLine(pen, margin, y, Width - margin, y);
+                    var bar = Bar(cx, y, r);
+                    g.DrawLine(pen, bar.Left, y - bar.Height / 2 - 3, bar.Left, y + bar.Height / 2 + 3);
+                    g.DrawLine(pen, bar.Right, y - bar.Height / 2 - 3, bar.Right, y + bar.Height / 2 + 3);
+                    break;
+                default:
+                    g.DrawEllipse(pen, cx - r + 2, y - r + 2, r * 2 - 4, r * 2 - 4);
+                    break;
+            }
         }
 
         private void DrawJudgement(Graphics g, Rectangle lane, float cx, float receptorY)

@@ -5,6 +5,9 @@ using System.IO;
 
 namespace Sync
 {
+    // Look of the notes and the receptor they land in.
+    internal enum NoteShape { Circle, Arrow, Line }
+
     // Small key=value settings file in %APPDATA%\SYNC\settings.ini
     internal sealed class Settings
     {
@@ -15,6 +18,7 @@ namespace Sync
         public int VisualOffsetMs = 0;      // + moves notes later on screen
         public bool ShowEarlyLate = true;
         public bool PracticeOnly = false;
+        public NoteShape Shape = NoteShape.Circle;
         public int WindowX = int.MinValue, WindowY = int.MinValue;
         public int WindowW = 220, WindowH = 560;
 
@@ -44,6 +48,10 @@ namespace Sync
                 s.VisualOffsetMs = Clamp(I(d, "visualOffsetMs", s.VisualOffsetMs), -200, 200);
                 s.ShowEarlyLate = B(d, "showEarlyLate", s.ShowEarlyLate);
                 s.PracticeOnly = B(d, "practiceOnly", s.PracticeOnly);
+                string shape;
+                NoteShape parsed;
+                if (d.TryGetValue("shape", out shape) && Enum.TryParse(shape, true, out parsed) && Enum.IsDefined(typeof(NoteShape), parsed))
+                    s.Shape = parsed;
                 s.WindowX = I(d, "x", s.WindowX);
                 s.WindowY = I(d, "y", s.WindowY);
                 s.WindowW = Clamp(I(d, "w", s.WindowW), 140, 2000);
@@ -67,6 +75,7 @@ namespace Sync
                     "visualOffsetMs=" + VisualOffsetMs,
                     "showEarlyLate=" + ShowEarlyLate,
                     "practiceOnly=" + PracticeOnly,
+                    "shape=" + Shape,
                     "x=" + WindowX, "y=" + WindowY, "w=" + WindowW, "h=" + WindowH
                 };
                 File.WriteAllLines(FilePath, lines.ToArray());
