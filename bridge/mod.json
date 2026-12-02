@@ -1,0 +1,11 @@
+{
+	"geode": "6.1.0",
+	"gd": {
+		"win": "2.2091"
+	},
+	"id": "crankity.sync-bridge",
+	"name": "SYNC Bridge",
+	"version": "v1.0.0",
+	"developer": "crankity",
+	"description": "Shares level timing with the SYNC overlay. Read-only: never presses buttons or changes gameplay."
+}
