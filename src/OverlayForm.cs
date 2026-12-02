@@ -21,8 +21,11 @@ namespace Sync
         private readonly Session session;
         private readonly LaneView lane;
         private readonly Panel settingsPanel;
+        private const int HOTKEY_RECORD = 3;
         private CheckBox hideCheck;
         private Label protectionLabel;
+        private Button recordButton;
+        private RecorderState shownRecState = (RecorderState)(-1);
 
         private bool resizing;
         private Point resizeStart;
@@ -90,6 +93,12 @@ namespace Sync
             while (!IsDisposed && !Native.PeekMessage(out msg, IntPtr.Zero, 0, 0, 0))
             {
                 session.Update();
+                if (recordButton != null && session.Recorder.State != shownRecState)
+                {
+                    shownRecState = session.Recorder.State;
+                    recordButton.Text = shownRecState == RecorderState.Recording ? "■ Stop and save"
+                        : shownRecState == RecorderState.Armed ? "Disarm recording" : "● Record";
+                }
                 if (Visible && WindowState != FormWindowState.Minimized)
                 {
                     lane.Invalidate();
@@ -226,23 +235,27 @@ namespace Sync
             };
             flow.Controls.Add(demo);
 
-            var useClear = MakeButton("Use last clear as chart");
-            useClear.Click += delegate
+            recordButton = MakeButton("● Record");
+            recordButton.Click += delegate { session.ToggleRecord(); ToggleSettings(); };
+            flow.Controls.Add(recordButton);
+
+            var retry = MakeButton("Retry save");
+            retry.Click += delegate { session.RetrySave(); ToggleSettings(); };
+            flow.Controls.Add(retry);
+
+            var reload = MakeButton("Reload replay for level");
+            reload.Click += delegate
             {
-                if (!session.UseLastClear()) session.ShowToast("No clear recorded on this level yet");
+                if (session.InLevel) { session.LoadChartForLevel(); session.ShowToast(session.Chart != null ? "Replay loaded" : "No replay for this level"); }
                 ToggleSettings();
             };
-            flow.Controls.Add(useClear);
+            flow.Controls.Add(reload);
 
-            var del = MakeButton("Delete this level's chart");
-            del.Click += delegate { session.DeleteChart(); ToggleSettings(); };
-            flow.Controls.Add(del);
-
-            var folder = MakeButton("Open charts folder");
+            var folder = MakeButton("Open replays folder");
             folder.Click += delegate
             {
-                Directory.CreateDirectory(ChartStore.Dir);
-                Process.Start("explorer.exe", "\"" + ChartStore.Dir + "\"");
+                Directory.CreateDirectory(ReplayStore.Dir);
+                Process.Start("explorer.exe", "\"" + ReplayStore.Dir + "\"");
             };
             flow.Controls.Add(folder);
 
@@ -252,8 +265,10 @@ namespace Sync
                 MaximumSize = new Size(180, 0),
                 ForeColor = Muted,
                 Margin = new Padding(0, 10, 0, 0),
-                Text = "Drop a .gdr macro (zBot, xdBot…) on the lane to use it as the level's chart.\n\n" +
-                       "Ctrl+Shift+H  show / hide\nCtrl+Shift+P  capture protection\n\n" +
+                Text = "Record: arm, then start or restart the level in practice mode. Checkpoint deaths trim the failed part; " +
+                       "it saves on Stop, completion, quitting or leaving practice.\n\n" +
+                       "Drop a .gdr macro (zBot, xdBot…) on the lane to import it.\n\n" +
+                       "Ctrl+Shift+R  record / stop\nCtrl+Shift+H  show / hide\nCtrl+Shift+P  capture protection\n\n" +
                        "Run GD windowed or borderless so the overlay can sit on top."
             };
             flow.Controls.Add(help);
@@ -317,12 +332,14 @@ namespace Sync
             ApplyAffinity(); // as early as possible: never captured, not even for one frame
             Native.RegisterHotKey(Handle, HOTKEY_TOGGLE_VISIBLE, Native.MOD_CONTROL | Native.MOD_SHIFT | Native.MOD_NOREPEAT, (uint)Keys.H);
             Native.RegisterHotKey(Handle, HOTKEY_TOGGLE_HIDDEN, Native.MOD_CONTROL | Native.MOD_SHIFT | Native.MOD_NOREPEAT, (uint)Keys.P);
+            Native.RegisterHotKey(Handle, HOTKEY_RECORD, Native.MOD_CONTROL | Native.MOD_SHIFT | Native.MOD_NOREPEAT, (uint)Keys.R);
         }
 
         protected override void OnHandleDestroyed(EventArgs e)
         {
             Native.UnregisterHotKey(Handle, HOTKEY_TOGGLE_VISIBLE);
             Native.UnregisterHotKey(Handle, HOTKEY_TOGGLE_HIDDEN);
+            Native.UnregisterHotKey(Handle, HOTKEY_RECORD);
             base.OnHandleDestroyed(e);
         }
 
@@ -338,6 +355,10 @@ namespace Sync
                 else if (id == HOTKEY_TOGGLE_HIDDEN && hideCheck != null)
                 {
                     hideCheck.Checked = !hideCheck.Checked;
+                }
+                else if (id == HOTKEY_RECORD)
+                {
+                    session.ToggleRecord();
                 }
             }
             base.WndProc(ref m);
@@ -394,6 +415,18 @@ namespace Sync
                 settings.WindowW = Width; settings.WindowH = Height;
             }
             settings.Save();
+            session.Shutdown();   // closing the guide saves an active take
+            if (session.Recorder.PendingReplay != null || session.Recorder.LastError != null && session.Recorder.LastError.StartsWith("Saving failed"))
+            {
+                var answer = MessageBox.Show(this, session.Recorder.LastError + "\n\nClose anyway and lose this recording?",
+                    "SYNC", MessageBoxButtons.YesNo, MessageBoxIcon.Warning);
+                if (answer == DialogResult.No)
+                {
+                    e.Cancel = true;
+                    Application.Idle += OnIdle;
+                    return;
+                }
+            }
             session.Dispose();
             base.OnFormClosing(e);
         }

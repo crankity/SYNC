@@ -1,12 +1,16 @@
-// SYNC Bridge - a read-only Geode mod that shares Geometry Dash's timing state
-// with the SYNC overlay through a named shared-memory block.
+// SYNC Bridge - read-only Geode mod that publishes Geometry Dash timing state to the
+// SYNC overlay through the "Local\CircleGuide-v1" memory-mapped file.
 //
-// It never presses buttons or changes gameplay. It only reports:
-//   - the current physics tick (m_gameState.m_currentProgress) with a QPC timestamp
-//   - level id/name, practice mode, paused, dead, completed
-//   - the player's own button presses/releases, respawns, deaths and completion
+// It never presses buttons or changes gameplay. It reports:
+//   - the simulation frame (PlayLayer::m_gameState.m_currentProgress)
+//   - level id/name, practice/paused/dead/platformer/active flags
+//   - player-one jump presses and releases (player two only in real 2P dual mode)
+//   - level init, resets/checkpoint respawns, practice changes, completion, quit
 //
-// Layout must match ShmLayout in src/GameLink.cs (SYNC overlay).
+// Protocol (little-endian), must match src/Protocol.cs:
+//   Header 64 bytes, then a ring of 4096 events x 128 bytes.
+//   Single writer (game main thread), 64-bit sequence numbers, per-slot sequence
+//   so the reader can reject torn or overwritten events.
 
 #include <Geode/Geode.hpp>
 #include <Geode/modify/PlayLayer.hpp>
@@ -16,6 +20,8 @@
 #define NOMINMAX
 #include <Windows.h>
 
+#include <atomic>
+#include <cstddef>
 #include <cstdint>
 #include <cstring>
 
@@ -23,111 +29,179 @@ using namespace geode::prelude;
 
 namespace {
 
-constexpr uint32_t kMagic = 0x434E5953; // 'SYNC'
-constexpr uint32_t kVersion = 1;
-constexpr uint32_t kMaxEvents = 512;
-constexpr float kTps = 240.0f;
+constexpr uint32_t kMagic = 0x31474343;   // "CCG1"
+constexpr uint32_t kProtocolVersion = 1;
+constexpr uint32_t kBuildId = 0x00020000; // bridge v2.0.0
+constexpr uint32_t kSlotCount = 4096;
+constexpr double kTps = 240.0;
+constexpr float kReportInterval = 1.0f / 60.0f;
+
+// Input frames are stamped at max(0, m_currentProgress - 1), the same convention
+// zBot uses inside handleButton. The overlay uses the same stamp for recording and
+// for live judging, so the convention cancels out; it only matters (by one tick)
+// when comparing against macros from other bots. Verify on each new GD version.
+constexpr uint32_t kInputFrameOffset = 1;
+
+enum EventType : uint32_t {
+    EvLevelInit = 1,
+    EvState = 2,
+    EvReset = 3,
+    EvInput = 4,
+    EvQuit = 5,
+    EvComplete = 6,
+    EvPracticeChanged = 7,
+};
 
 enum Flags : uint32_t {
-    FlagInLevel = 1u << 0,
-    FlagPractice = 1u << 1,
-    FlagDead = 1u << 2,
-    FlagPaused = 1u << 3,
-    FlagPlatformer = 1u << 4,
-    FlagCompleted = 1u << 5,
+    FlagPractice = 1,
+    FlagPaused = 2,
+    FlagDead = 4,
+    FlagPlatformer = 8,
+    FlagActive = 16,
+    FlagPlayerTwo = 64,
 };
 
-enum EventKind : uint8_t {
-    EventInput = 0,
-    EventReset = 1,
-    EventDeath = 2,
-    EventComplete = 3,
-    EventLevelStart = 4,
+struct Header {
+    uint32_t magic;          // 0
+    uint32_t version;        // 4
+    uint32_t pid;            // 8
+    uint32_t build;          // 12
+    uint64_t publishedSeq;   // 16
+    uint8_t reserved[40];    // 24
 };
 
-#pragma pack(push, 1)
 struct Event {
-    uint32_t tick;
-    uint8_t kind;
-    uint8_t button;
-    uint8_t down;
-    uint8_t player2;
+    uint64_t seq;            // 0
+    uint32_t type;           // 8
+    uint32_t frame;          // 12
+    int32_t levelId;         // 16
+    uint32_t flags;          // 20
+    uint32_t button;         // 24
+    uint32_t down;           // 28
+    double tps;              // 32
+    char levelName[88];      // 40
 };
 
 struct Shared {
-    uint32_t magic;        // 0
-    uint32_t version;      // 4
-    volatile LONG seq;     // 8   odd while writing (seqlock)
-    uint32_t flags;        // 12
-    int64_t qpc;           // 16  QueryPerformanceCounter at last update
-    int64_t qpcFreq;       // 24
-    int32_t levelId;       // 32
-    uint32_t tick;         // 36
-    float tps;             // 40
-    uint32_t resetCount;   // 44
-    uint32_t resetTick;    // 48
-    uint32_t eventCount;   // 52  total events ever written
-    uint32_t attempt;      // 56
-    uint32_t reserved;     // 60
-    char levelName[64];    // 64  UTF-8, NUL terminated
-    Event events[kMaxEvents]; // 128
+    Header header;
+    Event slots[kSlotCount];
 };
-#pragma pack(pop)
 
-static_assert(sizeof(Event) == 8);
-static_assert(offsetof(Shared, levelName) == 64);
-static_assert(offsetof(Shared, events) == 128);
+static_assert(sizeof(Header) == 64);
+static_assert(offsetof(Header, pid) == 8);
+static_assert(offsetof(Header, build) == 12);
+static_assert(offsetof(Header, publishedSeq) == 16);
+static_assert(sizeof(Event) == 128);
+static_assert(offsetof(Event, type) == 8);
+static_assert(offsetof(Event, frame) == 12);
+static_assert(offsetof(Event, levelId) == 16);
+static_assert(offsetof(Event, flags) == 20);
+static_assert(offsetof(Event, button) == 24);
+static_assert(offsetof(Event, down) == 28);
+static_assert(offsetof(Event, tps) == 32);
+static_assert(offsetof(Event, levelName) == 40);
+static_assert(offsetof(Shared, slots) == 64);
+static_assert(sizeof(Shared) == 64 + 4096 * 128);
+static_assert(std::atomic_ref<uint64_t>::required_alignment <= 8);
 
 Shared* g_shm = nullptr;
 HANDLE g_mapping = nullptr;
+uint64_t g_seq = 0;
+
+// Per-level state (main thread only).
+PlayLayer* g_activeLayer = nullptr;
+int32_t g_levelId = 0;
+char g_levelName[88] = {};
+bool g_suppressInputs = false;     // true while resetLevel runs (game-generated releases)
+bool g_lastDown[2] = {false, false};
+
+bool processAlive(DWORD pid) {
+    HANDLE h = OpenProcess(SYNCHRONIZE, FALSE, pid);
+    if (!h) return false;
+    bool alive = WaitForSingleObject(h, 0) == WAIT_TIMEOUT;
+    CloseHandle(h);
+    return alive;
+}
 
 void openShared() {
     if (g_shm) return;
     g_mapping = CreateFileMappingW(INVALID_HANDLE_VALUE, nullptr, PAGE_READWRITE, 0,
-                                   sizeof(Shared), L"Local\\SYNC_GD_Bridge_v1");
+                                   sizeof(Shared), L"Local\\CircleGuide-v1");
     if (!g_mapping) {
-        log::error("SYNC Bridge: CreateFileMapping failed ({})", GetLastError());
+        log::error("SYNC Bridge: CreateFileMappingW failed ({})", GetLastError());
         return;
     }
-    g_shm = static_cast<Shared*>(MapViewOfFile(g_mapping, FILE_MAP_ALL_ACCESS, 0, 0, sizeof(Shared)));
-    if (!g_shm) {
+    bool existed = GetLastError() == ERROR_ALREADY_EXISTS;
+    auto* shm = static_cast<Shared*>(MapViewOfFile(g_mapping, FILE_MAP_ALL_ACCESS, 0, 0, sizeof(Shared)));
+    if (!shm) {
         log::error("SYNC Bridge: MapViewOfFile failed ({})", GetLastError());
+        CloseHandle(g_mapping);
+        g_mapping = nullptr;
         return;
     }
-    std::memset(g_shm, 0, sizeof(Shared));
-    LARGE_INTEGER f;
-    QueryPerformanceFrequency(&f);
-    g_shm->qpcFreq = f.QuadPart;
-    g_shm->tps = kTps;
-    g_shm->version = kVersion;
-    g_shm->magic = kMagic;
-}
 
-// Seqlock writer helpers.
-struct WriteScope {
-    WriteScope() { if (g_shm) InterlockedIncrement(&g_shm->seq); }
-    ~WriteScope() {
-        if (!g_shm) return;
-        LARGE_INTEGER now;
-        QueryPerformanceCounter(&now);
-        g_shm->qpc = now.QuadPart;
-        InterlockedIncrement(&g_shm->seq);
+    // One game instance per mapping: refuse to share it with another live GD process.
+    DWORD self = GetCurrentProcessId();
+    if (existed && shm->header.magic == kMagic && shm->header.pid != 0 &&
+        shm->header.pid != self && processAlive(shm->header.pid)) {
+        log::error("SYNC Bridge: another Geometry Dash instance (pid {}) owns the bridge; disabled here",
+                   shm->header.pid);
+        UnmapViewOfFile(shm);
+        CloseHandle(g_mapping);
+        g_mapping = nullptr;
+        return;
     }
-};
 
-void setFlag(uint32_t flag, bool on) {
-    if (on) g_shm->flags |= flag; else g_shm->flags &= ~flag;
+    // Take ownership. Magic goes last so the reader never sees a half-initialised header.
+    std::atomic_ref<uint32_t>(shm->header.magic).store(0, std::memory_order_relaxed);
+    std::atomic_thread_fence(std::memory_order_release);
+    std::memset(reinterpret_cast<char*>(shm) + sizeof(uint32_t), 0, sizeof(Shared) - sizeof(uint32_t));
+    shm->header.version = kProtocolVersion;
+    shm->header.pid = self;
+    shm->header.build = kBuildId;
+    std::atomic_thread_fence(std::memory_order_release);
+    std::atomic_ref<uint32_t>(shm->header.magic).store(kMagic, std::memory_order_release);
+
+    g_shm = shm;
+    g_seq = 0;
 }
 
-void pushEvent(uint32_t tick, EventKind kind, int button = 0, bool down = false, bool p2 = false) {
-    Event& e = g_shm->events[g_shm->eventCount % kMaxEvents];
-    e.tick = tick;
-    e.kind = kind;
-    e.button = static_cast<uint8_t>(button);
-    e.down = down ? 1 : 0;
-    e.player2 = p2 ? 1 : 0;
-    g_shm->eventCount++;
+uint32_t flagsFor(PlayLayer* pl) {
+    uint32_t f = 0;
+    if (!pl) return f;
+    bool dead = pl->m_player1 && pl->m_player1->m_isDead;
+    if (pl->m_isPracticeMode) f |= FlagPractice;
+    if (pl->m_isPaused) f |= FlagPaused;
+    if (dead) f |= FlagDead;
+    if (pl->m_isPlatformer) f |= FlagPlatformer;
+    if (pl->m_started && !pl->m_isPaused && !dead && !pl->m_hasCompletedLevel) f |= FlagActive;
+    return f;
 }
+
+// Publish order: slot seq = 0, payload, release fence, slot seq = S, header seq = S.
+void publish(uint32_t type, uint32_t frame, uint32_t flags, uint32_t button = 0, bool down = false) {
+    if (!g_shm) return;
+    uint64_t s = ++g_seq;
+    Event& slot = g_shm->slots[(s - 1) % kSlotCount];
+
+    std::atomic_ref<uint64_t>(slot.seq).store(0, std::memory_order_relaxed);
+    std::atomic_thread_fence(std::memory_order_release);
+
+    slot.type = type;
+    slot.frame = frame;
+    slot.levelId = g_levelId;
+    slot.flags = flags;
+    slot.button = button;
+    slot.down = down ? 1u : 0u;
+    slot.tps = kTps;
+    std::memcpy(slot.levelName, g_levelName, sizeof(slot.levelName));
+
+    std::atomic_thread_fence(std::memory_order_release);
+    std::atomic_ref<uint64_t>(slot.seq).store(s, std::memory_order_release);
+    std::atomic_ref<uint64_t>(g_shm->header.publishedSeq).store(s, std::memory_order_release);
+}
+
+uint32_t frameOf(PlayLayer* pl) { return pl ? pl->m_gameState.m_currentProgress : 0; }
 
 } // namespace
 
@@ -138,100 +212,83 @@ $on_mod(Loaded) {
 class $modify(SyncPlayLayer, PlayLayer) {
     bool init(GJGameLevel* level, bool dontCreateObjects) {
         if (!PlayLayer::init(level, dontCreateObjects)) return false;
-        if (!g_shm) return true;
-        WriteScope w;
-        g_shm->levelId = level ? level->m_levelID.value() : 0;
-        std::memset(g_shm->levelName, 0, sizeof(g_shm->levelName));
-        if (level) {
-            std::strncpy(g_shm->levelName, level->m_levelName.c_str(), sizeof(g_shm->levelName) - 1);
-        }
-        g_shm->flags = FlagInLevel;
-        setFlag(FlagPractice, m_isPracticeMode);
-        setFlag(FlagPlatformer, m_isPlatformer);
-        g_shm->tick = m_gameState.m_currentProgress;
-        g_shm->attempt = 0;
-        pushEvent(g_shm->tick, EventLevelStart);
+
+        g_activeLayer = this;
+        g_levelId = level ? level->m_levelID.value() : 0;
+        std::memset(g_levelName, 0, sizeof(g_levelName));
+        if (level) std::strncpy(g_levelName, level->m_levelName.c_str(), sizeof(g_levelName) - 1);
+        g_lastDown[0] = g_lastDown[1] = false;
+        g_suppressInputs = false;
+
+        publish(EvLevelInit, frameOf(this), flagsFor(this));
+        // Periodic telemetry at ~60 Hz instead of work on every rendered frame.
+        this->schedule(schedule_selector(SyncPlayLayer::syncReportState), kReportInterval);
         return true;
     }
 
+    void syncReportState(float) {
+        if (g_activeLayer != this) return;
+        publish(EvState, frameOf(this), flagsFor(this));
+    }
+
     void resetLevel() {
+        // Inputs the game generates while resetting (e.g. forced releases) are not the player's.
+        g_suppressInputs = true;
         PlayLayer::resetLevel();
-        if (!g_shm) return;
-        WriteScope w;
-        g_shm->tick = m_gameState.m_currentProgress;
-        g_shm->resetTick = g_shm->tick;
-        g_shm->resetCount++;
-        g_shm->attempt++;
-        setFlag(FlagDead, false);
-        setFlag(FlagCompleted, false);
-        setFlag(FlagPractice, m_isPracticeMode);
-        pushEvent(g_shm->tick, EventReset);
-    }
-
-    void destroyPlayer(PlayerObject* player, GameObject* object) {
-        PlayLayer::destroyPlayer(player, object);
-        if (!g_shm || !player || !player->m_isDead) return;
-        if (g_shm->flags & FlagDead) return;
-        WriteScope w;
-        setFlag(FlagDead, true);
-        pushEvent(m_gameState.m_currentProgress, EventDeath);
-    }
-
-    void levelComplete() {
-        PlayLayer::levelComplete();
-        if (!g_shm) return;
-        WriteScope w;
-        setFlag(FlagCompleted, true);
-        pushEvent(m_gameState.m_currentProgress, EventComplete);
+        g_suppressInputs = false;
+        g_lastDown[0] = g_lastDown[1] = false;
+        if (g_activeLayer != this) return;
+        // Report the restored frame: 0 for a full restart, the checkpoint frame otherwise.
+        publish(EvReset, frameOf(this), flagsFor(this));
     }
 
     void togglePracticeMode(bool practiceMode) {
         PlayLayer::togglePracticeMode(practiceMode);
-        if (!g_shm) return;
-        WriteScope w;
-        setFlag(FlagPractice, practiceMode);
+        if (g_activeLayer != this) return;
+        publish(EvPracticeChanged, frameOf(this), flagsFor(this));
+    }
+
+    void levelComplete() {
+        PlayLayer::levelComplete();
+        if (g_activeLayer != this) return;
+        publish(EvComplete, frameOf(this), flagsFor(this));
     }
 
     void pauseGame(bool unfocused) {
         PlayLayer::pauseGame(unfocused);
-        if (!g_shm) return;
-        WriteScope w;
-        setFlag(FlagPaused, true);
+        if (g_activeLayer == this) publish(EvState, frameOf(this), flagsFor(this));
     }
 
     void resume() {
         PlayLayer::resume();
-        if (!g_shm) return;
-        WriteScope w;
-        setFlag(FlagPaused, false);
+        if (g_activeLayer == this) publish(EvState, frameOf(this), flagsFor(this));
     }
 
     void onQuit() {
-        if (g_shm) {
-            WriteScope w;
-            g_shm->flags = 0;
+        if (g_activeLayer == this) {
+            publish(EvQuit, frameOf(this), flagsFor(this));
+            g_activeLayer = nullptr;
         }
         PlayLayer::onQuit();
     }
 };
 
 class $modify(SyncGameLayer, GJBaseGameLayer) {
-    void processCommands(float dt, bool isHalfTick, bool isLastTick) {
-        GJBaseGameLayer::processCommands(dt, isHalfTick, isLastTick);
-        if (!g_shm || !typeinfo_cast<PlayLayer*>(this)) return;
-        WriteScope w;
-        g_shm->tick = m_gameState.m_currentProgress;
-        setFlag(FlagPractice, m_isPracticeMode);
-        setFlag(FlagPaused, false);
-    }
-
     void handleButton(bool down, int button, bool isPlayer1) {
+        // Observe first, then let the game handle the input.
+        if (!g_suppressInputs && button == 1 && g_activeLayer &&
+            static_cast<GJBaseGameLayer*>(g_activeLayer) == this) {
+            // In single-player levels either input channel controls player one.
+            bool p2 = !isPlayer1 && m_levelSettings && m_levelSettings->m_twoPlayerMode && m_gameState.m_isDualMode;
+            int ch = p2 ? 1 : 0;
+            if (g_lastDown[ch] != down) { // drop duplicate consecutive states
+                g_lastDown[ch] = down;
+                uint32_t progress = m_gameState.m_currentProgress;
+                uint32_t frame = progress >= kInputFrameOffset ? progress - kInputFrameOffset : 0;
+                uint32_t flags = flagsFor(g_activeLayer) | (p2 ? FlagPlayerTwo : 0);
+                publish(EvInput, frame, flags, static_cast<uint32_t>(button), down);
+            }
+        }
         GJBaseGameLayer::handleButton(down, button, isPlayer1);
-        if (!g_shm || !typeinfo_cast<PlayLayer*>(this)) return;
-        bool p2 = !isPlayer1 && m_levelSettings && m_levelSettings->m_twoPlayerMode && m_gameState.m_isDualMode;
-        uint32_t progress = m_gameState.m_currentProgress;
-        WriteScope w;
-        // Same convention as zBot: an input belongs to the tick just processed.
-        pushEvent(progress > 0 ? progress - 1 : 0, EventInput, button, down, p2);
     }
 };

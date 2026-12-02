@@ -1,0 +1,588 @@
+// SYNC test suite. Run with tests\run-tests.cmd (builds SYNC.exe first).
+// A FakeBridge writes the CircleGuide-v1 protocol exactly like bridge/src/main.cpp,
+// and the real BridgeReader / Recorder / Session / ReplayStore consume it.
+
+using System;
+using System.Collections.Generic;
+using System.IO;
+using System.IO.MemoryMappedFiles;
+using System.Text;
+using System.Threading;
+using Sync;
+
+internal sealed class FakeClock
+{
+    public double T = 1000;
+    public double Now() { return T; }
+}
+
+// Mirror of the C++ writer: slot seq = 0, payload, barrier, slot seq = S, header seq = S.
+internal sealed class FakeBridge : IDisposable
+{
+    public readonly MemoryMappedFile Mmf;
+    public readonly MemoryMappedViewAccessor View;
+    public ulong Seq;
+    public int LevelId = 4242;
+    public string LevelName = "Test Level";
+
+    public FakeBridge(string name, int pid)
+    {
+        Mmf = MemoryMappedFile.CreateNew(name, Protocol.MappingSize);
+        View = Mmf.CreateViewAccessor(0, Protocol.MappingSize);
+        TakeOver(pid);
+    }
+
+    // Same order as the bridge taking ownership: magic last.
+    public void TakeOver(int pid)
+    {
+        View.Write(Protocol.HMagic, 0u);
+        Thread.MemoryBarrier();
+        var zero = new byte[Protocol.MappingSize - 4];
+        View.WriteArray(4, zero, 0, zero.Length);
+        View.Write(Protocol.HVersion, Protocol.Version);
+        View.Write(Protocol.HPid, pid);
+        View.Write(Protocol.HBuild, 0x00020000u);
+        Seq = 0;
+        Thread.MemoryBarrier();
+        View.Write(Protocol.HMagic, Protocol.Magic);
+    }
+
+    public void Publish(BridgeEventType type, uint frame, uint flags, uint button = 0, bool down = false)
+    {
+        ulong s = ++Seq;
+        long off = Protocol.SlotOffset(s);
+        View.Write(off + Protocol.ESeq, 0UL);
+        Thread.MemoryBarrier();
+        View.Write(off + Protocol.EType, (uint)type);
+        View.Write(off + Protocol.EFrame, frame);
+        View.Write(off + Protocol.ELevelId, LevelId);
+        View.Write(off + Protocol.EFlags, flags);
+        View.Write(off + Protocol.EButton, button);
+        View.Write(off + Protocol.EDown, down ? 1u : 0u);
+        View.Write(off + Protocol.ETps, 240.0);
+        var name = new byte[Protocol.LevelNameSize];
+        var nb = Encoding.UTF8.GetBytes(LevelName);
+        Array.Copy(nb, name, Math.Min(nb.Length, name.Length - 1));
+        View.WriteArray(off + Protocol.ELevelName, name, 0, name.Length);
+        Thread.MemoryBarrier();
+        View.Write(off + Protocol.ESeq, s);
+        View.Write(Protocol.HPublishedSeq, s);
+    }
+
+    public const uint P = Protocol.FlagPractice;
+    public const uint A = Protocol.FlagActive;
+
+    public void Init(uint flags = P | A) { Publish(BridgeEventType.LevelInit, 0, flags); }
+    public void State(uint frame, uint flags = P | A) { Publish(BridgeEventType.State, frame, flags); }
+    public void Reset(uint frame, uint flags = P | A) { Publish(BridgeEventType.Reset, frame, flags); }
+    public void Press(uint frame, uint flags = P | A) { Publish(BridgeEventType.Input, frame, flags, 1, true); }
+    public void Release(uint frame, uint flags = P | A) { Publish(BridgeEventType.Input, frame, flags, 1, false); }
+    public void Complete(uint frame) { Publish(BridgeEventType.Complete, frame, P); }
+    public void Quit(uint frame) { Publish(BridgeEventType.Quit, frame, P); }
+    public void PracticeChanged(uint frame, bool on) { Publish(BridgeEventType.PracticeChanged, frame, on ? P | A : A); }
+
+    public void Dispose() { View.Dispose(); Mmf.Dispose(); }
+}
+
+// A session wired to a fake bridge, fake clock and a temp replays folder.
+internal sealed class Rig : IDisposable
+{
+    public readonly string Name = "Local\\CircleGuide-test-" + Guid.NewGuid().ToString("N");
+    public readonly FakeClock Clock = new FakeClock();
+    public readonly HashSet<int> Alive = new HashSet<int> { 1001, 1002 };
+    public FakeBridge Bridge;
+    public readonly Session Session;
+    public readonly string Dir;
+
+    public Rig(bool startBridge = true)
+    {
+        Dir = Path.Combine(Path.GetTempPath(), "sync-tests-" + Guid.NewGuid().ToString("N"));
+        Directory.CreateDirectory(Dir);
+        ReplayStore.Dir = Dir;
+        if (startBridge) Bridge = new FakeBridge(Name, 1001);
+        var reader = new BridgeReader(Name, p => Alive.Contains(p), Clock.Now);
+        Session = new Session(new Settings(), reader, Clock.Now);
+    }
+
+    // Poll like the render loop does, advancing the fake clock a little each time.
+    public void Pump(int frames = 1)
+    {
+        for (int i = 0; i < frames; i++) { Clock.T += 0.005; Session.Update(); }
+    }
+
+    public string[] Files() { return Directory.GetFiles(Dir, "*" + ReplayStore.Extension); }
+
+    public Replay OnlyReplay()
+    {
+        var files = Files();
+        Check.Equal(1, files.Length, "replay file count");
+        string err;
+        var r = ReplayStore.Load(files[0], out err);
+        Check.True(r != null, "replay loads: " + err);
+        return r;
+    }
+
+    // Connect, enter a practice level, arm and start a take at frame 0.
+    public void StartTake()
+    {
+        Pump();
+        Bridge.Init();
+        Pump();
+        Check.True(Session.Connected && Session.InLevel, "connected and in level");
+        Session.ToggleRecord();
+        Check.Equal(RecorderState.Armed, Session.Recorder.State, "armed");
+        Bridge.Reset(0);
+        Pump();
+        Check.Equal(RecorderState.Recording, Session.Recorder.State, "recording after practice reset at frame 0");
+    }
+
+    public void Dispose()
+    {
+        Session.Dispose();
+        if (Bridge != null) Bridge.Dispose();
+        try { Directory.Delete(Dir, true); } catch (Exception) { }
+    }
+}
+
+internal static class Check
+{
+    public static void True(bool c, string what) { if (!c) throw new Exception("Expected true: " + what); }
+    public static void Equal<T>(T expected, T actual, string what)
+    {
+        if (!EqualityComparer<T>.Default.Equals(expected, actual))
+            throw new Exception(what + ": expected <" + expected + "> but was <" + actual + ">");
+    }
+    public static void Inputs(IList<InputEv> actual, params object[] frameDownPairs)
+    {
+        var sb = new StringBuilder();
+        foreach (var e in actual) sb.Append(e.Frame).Append(e.Down ? "v " : "^ ");
+        Equal(frameDownPairs.Length / 2, actual.Count, "input count [" + sb + "]");
+        for (int i = 0; i < actual.Count; i++)
+        {
+            Equal((int)frameDownPairs[2 * i], actual[i].Frame, "frame #" + i + " [" + sb + "]");
+            Equal((bool)frameDownPairs[2 * i + 1], actual[i].Down, "down #" + i + " [" + sb + "]");
+        }
+    }
+}
+
+internal static class Program
+{
+    private static int passed, failed;
+
+    private static void Test(string name, Action body)
+    {
+        try { body(); passed++; Console.WriteLine("PASS  " + name); }
+        catch (Exception ex) { failed++; Console.WriteLine("FAIL  " + name + "\n      " + ex.Message); }
+    }
+
+    private static int Main()
+    {
+        // ---------- full chain ----------
+        Test("full chain: press -> bridge -> recorder -> checkpoint trim -> Stop -> file -> reload -> cue position", () =>
+        {
+            using (var rig = new Rig())
+            {
+                rig.StartTake();
+                var b = rig.Bridge;
+                b.Press(240); b.Release(250);          // tap
+                b.Press(480); b.Release(600);          // hold (0.5 s)
+                b.State(640);
+                b.Press(700);                          // held when the player dies
+                b.State(720, Protocol.FlagPractice | Protocol.FlagDead);
+                b.Reset(650);                          // checkpoint respawn restores frame 650
+                rig.Pump();
+                Check.Inputs(rig.Session.Recorder.Timeline, 240, true, 250, false, 480, true, 600, false);
+                b.Press(800); b.Release(810);
+                rig.Pump();
+                rig.Session.ToggleRecord();            // Stop
+                Check.Equal(RecorderState.Idle, rig.Session.Recorder.State, "stopped");
+
+                var r = rig.OnlyReplay();
+                Check.Equal(1, r.Version, "version");
+                Check.Equal(4242, r.LevelId, "level id");
+                Check.Equal("Test Level", r.LevelName, "level name");
+                Check.Equal(240.0, r.Tps, "tps");
+                Check.Inputs(r.Inputs, 240, true, 250, false, 480, true, 600, false, 800, true, 810, false);
+                Check.True(Path.GetFileName(rig.Files()[0]).StartsWith("Test_Level_4242_"), "file name pattern");
+                Check.Equal(0, Directory.GetFiles(rig.Dir, "*.tmp").Length, "no temp files left");
+
+                // Reload: cues for the matching level, presses paired with releases.
+                rig.Session.LoadChartForLevel();
+                var chart = rig.Session.Chart;
+                Check.True(chart != null, "chart loaded for matching level");
+                Check.Equal(3, chart.Notes.Count, "note count");
+                Check.Equal(480, chart.Notes[1].Tick, "hold head");
+                Check.Equal(600, chart.Notes[1].EndTick, "hold tail");
+                Check.True(!chart.Notes[0].IsHold && !chart.Notes[2].IsHold, "short presses are taps");
+
+                // Positioned on screen: at the receptor on its frame, at spawn scrollMs earlier.
+                float receptor = 500, spawn = 0; int scroll = 700;
+                Check.True(Math.Abs(LaneMath.NoteY(480, 480, 240, receptor, spawn, scroll) - receptor) < 0.01f, "at receptor on its frame");
+                Check.True(Math.Abs(LaneMath.NoteY(480, 480 - 0.7 * 240, 240, receptor, spawn, scroll) - spawn) < 0.01f, "at spawn 700 ms early");
+            }
+        });
+
+        Test("checkpoint respawn while holding appends a release at the restored frame", () =>
+        {
+            using (var rig = new Rig())
+            {
+                rig.StartTake();
+                rig.Bridge.Press(100); rig.Bridge.Release(110);
+                rig.Bridge.Press(300);
+                rig.Bridge.Reset(350);
+                rig.Pump();
+                Check.Inputs(rig.Session.Recorder.Timeline, 100, true, 110, false, 300, true, 350, false);
+                rig.Bridge.Press(360); rig.Bridge.Release(370);
+                rig.Pump();
+                Check.Inputs(rig.Session.Recorder.Timeline, 100, true, 110, false, 300, true, 350, false, 360, true, 370, false);
+            }
+        });
+
+        Test("binary-search trim on a long timeline", () =>
+        {
+            var rec = new Recorder();
+            rec.Arm(true);
+            var ev = new BridgeEvent { Type = BridgeEventType.Reset, Frame = 0, Flags = Protocol.FlagPractice, LevelName = "x" };
+            rec.OnEvent(ev);
+            for (int i = 0; i < 10000; i++)
+            {
+                rec.OnEvent(new BridgeEvent { Type = BridgeEventType.Input, Button = 1, Frame = (uint)(i * 10), Down = i % 2 == 0, LevelName = "x" });
+            }
+            rec.TrimAt(50005);
+            Check.Equal(5002, rec.Count, "5001 kept frames < 50005 plus the appended release");
+            Check.Equal(50005, rec.Timeline[rec.Count - 1].Frame, "release appended at F");
+            Check.True(!rec.Timeline[rec.Count - 1].Down, "appended entry is a release");
+        });
+
+        Test("reset to frame 0 clears the current take", () =>
+        {
+            using (var rig = new Rig())
+            {
+                rig.StartTake();
+                rig.Bridge.Press(100); rig.Bridge.Release(110);
+                rig.Bridge.Reset(0);
+                rig.Pump();
+                Check.Equal(0, rig.Session.Recorder.Count, "take cleared");
+                Check.Equal(RecorderState.Recording, rig.Session.Recorder.State, "still recording");
+            }
+        });
+
+        // ---------- death / pause ----------
+        Test("death does not stop recording", () =>
+        {
+            using (var rig = new Rig())
+            {
+                rig.StartTake();
+                rig.Bridge.Press(100); rig.Bridge.Release(110);
+                rig.Bridge.State(150, Protocol.FlagPractice | Protocol.FlagDead);
+                rig.Pump(20);
+                Check.Equal(RecorderState.Recording, rig.Session.Recorder.State, "recording after death");
+                Check.True(rig.Session.Dead, "dead flag reported");
+                rig.Bridge.Reset(120);
+                rig.Bridge.Press(130);
+                rig.Pump();
+                Check.Inputs(rig.Session.Recorder.Timeline, 100, true, 110, false, 130, true);
+            }
+        });
+
+        Test("pause and quiet telemetry are 'game idle', not exit; recording continues", () =>
+        {
+            using (var rig = new Rig())
+            {
+                rig.StartTake();
+                rig.Bridge.Press(100); rig.Bridge.Release(110);
+                rig.Bridge.State(200, Protocol.FlagPractice | Protocol.FlagPaused);
+                rig.Pump();
+                Check.True(rig.Session.Paused, "paused flag");
+                rig.Clock.T += 3;                       // minimized: no telemetry for 3 s, process alive
+                rig.Pump();
+                Check.True(rig.Session.Connected, "still connected");
+                Check.True(rig.Session.GameIdle, "reported as idle");
+                Check.Equal(RecorderState.Recording, rig.Session.Recorder.State, "still recording");
+                double tick = rig.Session.DisplayTick;
+                rig.Pump(10);
+                Check.Equal(tick, rig.Session.DisplayTick, "lane frozen while paused");
+                rig.Bridge.State(201);
+                rig.Pump();
+                Check.True(!rig.Session.GameIdle, "telemetry back");
+            }
+        });
+
+        // ---------- connection handling ----------
+        Test("missing bridge: not connected, recording refused", () =>
+        {
+            using (var rig = new Rig(false))
+            {
+                rig.Pump(5);
+                Check.Equal(LinkStatus.NoBridge, rig.Session.Status, "status");
+                rig.Session.ToggleRecord();
+                Check.Equal(RecorderState.Idle, rig.Session.Recorder.State, "not armed");
+                Check.True(rig.Session.Recorder.LastError != null && rig.Session.Recorder.LastError.Contains("no bridge"), "clear error");
+            }
+        });
+
+        Test("connects when the game starts later (periodic retry)", () =>
+        {
+            using (var rig = new Rig(false))
+            {
+                rig.Pump();
+                Check.True(!rig.Session.Connected, "not yet");
+                rig.Bridge = new FakeBridge(rig.Name, 1001);
+                rig.Clock.T += 1.1;
+                rig.Pump();
+                Check.True(rig.Session.Connected, "connected after retry");
+            }
+        });
+
+        Test("first attach skips stale historical events", () =>
+        {
+            using (var rig = new Rig())
+            {
+                rig.Bridge.Init();
+                for (uint i = 0; i < 50; i++) { rig.Bridge.Press(i * 10); rig.Bridge.Release(i * 10 + 5); }
+                rig.Pump();
+                Check.True(rig.Session.Connected, "connected");
+                Check.True(!rig.Session.JumpHeld && rig.Session.Recorder.Count == 0, "history not replayed");
+                rig.Bridge.State(600);
+                rig.Pump();
+                Check.True(rig.Session.InLevel, "picks up live state after attach");
+            }
+        });
+
+        Test("incompatible protocol version is rejected", () =>
+        {
+            using (var rig = new Rig())
+            {
+                rig.Bridge.View.Write(Protocol.HVersion, 99u);
+                rig.Pump();
+                Check.Equal(LinkStatus.IncompatibleVersion, rig.Session.Status, "status");
+            }
+        });
+
+        Test("game exit saves the take and disconnects", () =>
+        {
+            using (var rig = new Rig())
+            {
+                rig.StartTake();
+                rig.Bridge.Press(100); rig.Bridge.Release(110);
+                rig.Pump();
+                rig.Alive.Remove(1001);                  // process gone
+                rig.Clock.T += 1.5;
+                rig.Pump();
+                Check.Equal(LinkStatus.NoBridge, rig.Session.Status, "disconnected");
+                Check.Equal(RecorderState.Idle, rig.Session.Recorder.State, "stopped");
+                Check.Inputs(rig.OnlyReplay().Inputs, 100, true, 110, false);
+            }
+        });
+
+        Test("game restart: saves the take, resets cursor, no stale replay", () =>
+        {
+            using (var rig = new Rig())
+            {
+                rig.StartTake();
+                rig.Bridge.Press(100); rig.Bridge.Release(110);
+                rig.Pump();
+                rig.Bridge.TakeOver(1002);                   // new GD process takes over the mapping
+                rig.Bridge.Init();
+                rig.Bridge.Press(5); rig.Bridge.Release(6);
+                rig.Pump();
+                Check.Equal(RecorderState.Idle, rig.Session.Recorder.State, "old take stopped");
+                Check.Inputs(rig.OnlyReplay().Inputs, 100, true, 110, false);
+                Check.Equal(1002, rig.Session.Connected ? 1002 : 0, "connected to new process");
+                Check.True(!rig.Session.JumpHeld, "events from before the attach point not replayed");
+                rig.Bridge.Press(50);
+                rig.Pump();
+                Check.True(rig.Session.JumpHeld, "new events flow");
+            }
+        });
+
+        // ---------- integrity ----------
+        Test("buffer overflow stops recording with an error and saves the partial take", () =>
+        {
+            using (var rig = new Rig())
+            {
+                rig.StartTake();
+                rig.Bridge.Press(100); rig.Bridge.Release(110);
+                rig.Pump();
+                for (uint i = 0; i < 5000; i++) rig.Bridge.State(200 + i);   // reader falls > 4096 behind
+                rig.Pump();
+                Check.Equal(RecorderState.Idle, rig.Session.Recorder.State, "recording stopped");
+                Check.True(rig.Session.Recorder.LastError.Contains("lost"), "clear error: " + rig.Session.Recorder.LastError);
+                Check.Inputs(rig.OnlyReplay().Inputs, 100, true, 110, false);
+            }
+        });
+
+        Test("torn or overwritten slot is rejected, not accepted", () =>
+        {
+            using (var rig = new Rig())
+            {
+                rig.StartTake();
+                rig.Bridge.Press(100);
+                // Simulate the slot being overwritten after the header was published.
+                long off = Protocol.SlotOffset(rig.Bridge.Seq);
+                rig.Bridge.View.Write(off + Protocol.ESeq, rig.Bridge.Seq + Protocol.SlotCount);
+                rig.Pump();
+                Check.Equal(0, rig.Session.Recorder.Count, "corrupt event not recorded");
+                Check.Equal(RecorderState.Idle, rig.Session.Recorder.State, "recording stopped on data loss");
+            }
+        });
+
+        Test("duplicate input events are filtered", () =>
+        {
+            using (var rig = new Rig())
+            {
+                rig.StartTake();
+                rig.Bridge.Press(100); rig.Bridge.Press(101);
+                rig.Bridge.Release(110); rig.Bridge.Release(111);
+                rig.Bridge.Press(200);
+                rig.Pump();
+                Check.Inputs(rig.Session.Recorder.Timeline, 100, true, 110, false, 200, true);
+            }
+        });
+
+        Test("player-two inputs are not recorded", () =>
+        {
+            using (var rig = new Rig())
+            {
+                rig.StartTake();
+                rig.Bridge.Publish(BridgeEventType.Input, 100, FakeBridge.P | Protocol.FlagPlayerTwo, 1, true);
+                rig.Bridge.Publish(BridgeEventType.Input, 105, FakeBridge.P, 2, true); // not the jump button
+                rig.Bridge.Press(120);
+                rig.Pump();
+                Check.Inputs(rig.Session.Recorder.Timeline, 120, true);
+            }
+        });
+
+        // ---------- stop triggers ----------
+        Test("saves on completion, quit and leaving practice", () =>
+        {
+            foreach (var trigger in new[] { "complete", "quit", "practice-off" })
+            {
+                using (var rig = new Rig())
+                {
+                    rig.StartTake();
+                    rig.Bridge.Press(100); rig.Bridge.Release(110);
+                    if (trigger == "complete") rig.Bridge.Complete(500);
+                    else if (trigger == "quit") rig.Bridge.Quit(300);
+                    else rig.Bridge.PracticeChanged(300, false);
+                    rig.Pump();
+                    Check.Equal(RecorderState.Idle, rig.Session.Recorder.State, trigger + ": stopped");
+                    Check.Inputs(rig.OnlyReplay().Inputs, 100, true, 110, false);
+                }
+            }
+        });
+
+        Test("closing the guide saves the take", () =>
+        {
+            using (var rig = new Rig())
+            {
+                rig.StartTake();
+                rig.Bridge.Press(100);
+                rig.Pump();
+                rig.Session.Shutdown();
+                Check.Inputs(rig.OnlyReplay().Inputs, 100, true);
+            }
+        });
+
+        Test("empty recording is rejected, no file written", () =>
+        {
+            using (var rig = new Rig())
+            {
+                rig.StartTake();
+                rig.Bridge.Complete(500);
+                rig.Pump();
+                Check.Equal(0, rig.Files().Length, "no file");
+                Check.True(rig.Session.Recorder.LastError.Contains("empty"), "error says empty");
+            }
+        });
+
+        Test("take starts only in practice at frame 0/1, and from practice toggle at start", () =>
+        {
+            using (var rig = new Rig())
+            {
+                rig.Pump(); rig.Bridge.Init(FakeBridge.A); rig.Pump();
+                rig.Session.ToggleRecord();
+                rig.Bridge.Reset(0, FakeBridge.A);          // normal mode restart: no take
+                rig.Pump();
+                Check.Equal(RecorderState.Armed, rig.Session.Recorder.State, "normal-mode reset doesn't start");
+                rig.Bridge.Reset(500);                      // checkpoint-like frame in practice: no take
+                rig.Pump();
+                Check.Equal(RecorderState.Armed, rig.Session.Recorder.State, "mid-level reset doesn't start");
+                rig.Bridge.PracticeChanged(1, true);
+                rig.Pump();
+                Check.Equal(RecorderState.Recording, rig.Session.Recorder.State, "practice toggled at frame 1 starts");
+            }
+        });
+
+        Test("save failure keeps the take in memory; retry succeeds", () =>
+        {
+            using (var rig = new Rig())
+            {
+                rig.StartTake();
+                rig.Bridge.Press(100); rig.Bridge.Release(110);
+                rig.Pump();
+                string blocker = Path.Combine(rig.Dir, "blocked");
+                File.WriteAllText(blocker, "file, not a folder");
+                ReplayStore.Dir = blocker;                  // saving will fail
+                rig.Session.ToggleRecord();
+                Check.True(rig.Session.Recorder.PendingReplay != null, "kept in memory");
+                Check.True(rig.Session.Recorder.LastError.Contains("Saving failed"), "error shown");
+                ReplayStore.Dir = rig.Dir;
+                rig.Session.RetrySave();
+                Check.True(rig.Session.Recorder.PendingReplay == null, "pending cleared");
+                Check.Inputs(rig.OnlyReplay().Inputs, 100, true, 110, false);
+            }
+        });
+
+        // ---------- replay files ----------
+        Test("replay JSON round-trip and validation", () =>
+        {
+            var r = new Replay { LevelId = 7, LevelName = "Q\"uote \\ name", Inputs = { new InputEv(240, true), new InputEv(270, false) } };
+            string err;
+            var back = Replay.FromJson(r.ToJson(), out err);
+            Check.True(back != null, "round trip: " + err);
+            Check.Equal(r.LevelName, back.LevelName, "name escaped");
+            Check.Inputs(back.Inputs, 240, true, 270, false);
+
+            Func<string, bool> rejects = j => Replay.FromJson(j, out err) == null;
+            string ok = "{\"Version\":1,\"LevelId\":1,\"LevelName\":\"a\",\"Tps\":240,\"Inputs\":[{\"Frame\":1,\"Down\":true}]}";
+            Check.True(!rejects(ok), "valid file accepted");
+            Check.True(rejects(ok.Replace("\"Version\":1", "\"Version\":2")), "unsupported version");
+            Check.True(rejects(ok.Replace("\"Tps\":240", "\"Tps\":60")), "unsupported tps");
+            Check.True(rejects(ok.Replace("\"Frame\":1", "\"Frame\":-1")), "negative frame");
+            Check.True(rejects(ok.Replace("[{\"Frame\":1,\"Down\":true}]", "[{\"Frame\":5,\"Down\":true},{\"Frame\":2,\"Down\":false}]")), "out of order");
+            Check.True(rejects(ok.Replace("\"Down\":true", "\"Down\":1")), "invalid entry");
+            Check.True(rejects(ok.Replace("\"Frame\":1", "\"Frame\":1.5")), "non-integer frame");
+            Check.True(rejects("not json"), "garbage");
+        });
+
+        Test("cues load only for matching level id AND name", () =>
+        {
+            using (var rig = new Rig())
+            {
+                ReplayStore.Save(new Replay { LevelId = 4242, LevelName = "Other Name", Inputs = { new InputEv(10, true) } }, DateTime.Now);
+                ReplayStore.Save(new Replay { LevelId = 1, LevelName = "Test Level", Inputs = { new InputEv(10, true) } }, DateTime.Now);
+                rig.Pump(); rig.Bridge.Init(); rig.Pump();
+                Check.True(rig.Session.Chart == null, "no cues from mismatched replays");
+                ReplayStore.Save(new Replay { LevelId = 4242, LevelName = "Test Level", Inputs = { new InputEv(10, true) } }, DateTime.Now);
+                rig.Session.LoadChartForLevel();
+                Check.True(rig.Session.Chart != null, "matching replay loads");
+            }
+        });
+
+        Test("oversized file is rejected", () =>
+        {
+            string dir = Path.Combine(Path.GetTempPath(), "sync-big-" + Guid.NewGuid().ToString("N"));
+            Directory.CreateDirectory(dir);
+            string p = Path.Combine(dir, "big.cguide.json");
+            using (var fs = File.Create(p)) fs.SetLength(ReplayStore.MaxFileBytes + 1);
+            string err;
+            Check.True(ReplayStore.Load(p, out err) == null && err.Contains("too large"), "rejected: " + err);
+            Directory.Delete(dir, true);
+        });
+
+        Console.WriteLine();
+        Console.WriteLine(passed + " passed, " + failed + " failed");
+        return failed == 0 ? 0 : 1;
+    }
+}

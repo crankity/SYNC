@@ -9,6 +9,6 @@ if not exist "%CSC%" (
 )
 if not exist "%~dp0build" mkdir "%~dp0build"
 "%CSC%" /nologo /target:winexe /optimize+ /platform:anycpu /win32manifest:"%~dp0src\app.manifest" /out:"%~dp0build\SYNC.exe" ^
-  /r:System.Windows.Forms.dll /r:System.Drawing.dll /r:System.Web.Extensions.dll "%~dp0src\*.cs"
+  /r:System.Windows.Forms.dll /r:System.Drawing.dll /r:System.Web.Extensions.dll /r:System.Core.dll "%~dp0src\*.cs"
 if errorlevel 1 exit /b 1
 echo Built build\SYNC.exe

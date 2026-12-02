@@ -6,13 +6,15 @@
 
 using System;
 using System.Reflection;
+using System.Runtime.CompilerServices;
 using System.Windows.Forms;
 
 [assembly: AssemblyTitle("SYNC")]
 [assembly: AssemblyProduct("SYNC")]
 [assembly: AssemblyDescription("Single-lane Geometry Dash timing trainer, hidden from screen capture")]
-[assembly: AssemblyVersion("2.0.0.0")]
-[assembly: AssemblyFileVersion("2.0.0.0")]
+[assembly: AssemblyVersion("3.0.0.0")]
+[assembly: AssemblyFileVersion("3.0.0.0")]
+[assembly: InternalsVisibleTo("SyncTests")]
 
 namespace Sync
 {

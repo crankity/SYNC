@@ -4,292 +4,397 @@ using System.Diagnostics;
 
 namespace Sync
 {
-    // Game logic for the lane: follows the game's physics tick, records the player's
-    // clicks (zBot-style trimming on respawn), and judges clicks against the chart.
-    // It never sends input to the game.
-    internal sealed class Session
+    // Glue between the bridge, the recorder and the lane. Follows the game's simulation
+    // frame, judges the player's own clicks against the loaded replay, and never sends
+    // input to the game.
+    internal sealed class Session : IDisposable
     {
-        // Hit windows in milliseconds (osu!mania-like).
         public const double PerfectMs = 22, GreatMs = 45, GoodMs = 80, MehMs = 120;
+        private const double StaleAfter = 0.5;      // seconds without telemetry => game idle (paused/minimized)
+        private const double MaxExtrapolate = 0.04; // never run the lane more than 40 ms past the last packet
 
         private readonly Settings settings;
-        private readonly GameLink link = new GameLink();
-        private readonly List<GameEvent> events = new List<GameEvent>();
-        private readonly List<InputEv> recording = new List<InputEv>();
+        private readonly BridgeReader reader;
+        private readonly Func<double> now;
+        private readonly List<BridgeEvent> events = new List<BridgeEvent>();
+        public readonly Recorder Recorder;
 
-        public GameSnapshot Snap = new GameSnapshot();
-        public Chart Chart;
-        public string ChartKey;
+        // Connection / level state
+        public LinkStatus Status { get; private set; }
+        public bool InLevel { get; private set; }
+        public int LevelId { get; private set; }
+        public string LevelName { get; private set; }
+        public uint Flags { get; private set; }
+        public bool Completed { get; private set; }
+        public bool GameIdle { get; private set; }
         public string Title = "";
+
+        // Timeline
         public double DisplayTick;
+        public double Tps = 240;
+        private double lastFrame, lastFrameAt, lastEventAt;
+        private bool active, snapNext;
+
+        // Cues & judging
+        public Chart Chart;
+        public string ChartPath;
         public bool JumpHeld;
-        public Chart LastClear;
         public int Combo, MaxCombo;
+        private readonly int[] counts = new int[6];
+        private int judgedCount;
+        private double weightSum;
+        private int missCursor;
 
         public Judgement LastJudge = Judgement.None;
         public double LastDeltaMs;
-        public long LastJudgeAt;
+        public double LastJudgeAt;
         public string Toast;
-        public long ToastAt;
+        public double ToastAt;
+        public double ToastSeconds = 4;
 
-        private uint lastResetCount;
-        private bool haveLevel;
-
-        // Demo mode: a generated chart and a simulated clock, no game needed.
+        // Demo mode
         public bool Demo;
-        private long demoStart;
+        private double demoStart;
 
-        public Session(Settings s) { settings = s; }
+        public Session(Settings settings) : this(settings, new BridgeReader(), null) { }
 
-        public float Tps { get { return Chart != null ? Chart.Tps : (Snap.Tps > 1 ? Snap.Tps : 240f); } }
-
-        public bool CuesHidden
+        public Session(Settings settings, BridgeReader reader, Func<double> clock)
         {
-            get { return settings.PracticeOnly && !Demo && Snap.InLevel && !Snap.Practice; }
+            this.settings = settings;
+            this.reader = reader;
+            now = clock ?? DefaultClock;
+            Recorder = new Recorder();
+            LevelName = "";
         }
 
-        public void ShowToast(string text)
+        private static double DefaultClock() { return Stopwatch.GetTimestamp() / (double)Stopwatch.Frequency; }
+        public double Now { get { return now(); } }
+
+        public bool Connected { get { return Status == LinkStatus.Connected; } }
+        public bool Practice { get { return (Flags & Protocol.FlagPractice) != 0; } }
+        public bool Paused { get { return (Flags & Protocol.FlagPaused) != 0; } }
+        public bool Dead { get { return (Flags & Protocol.FlagDead) != 0; } }
+        public bool CuesHidden { get { return settings.PracticeOnly && !Demo && InLevel && !Practice; } }
+
+        public double Accuracy { get { return judgedCount == 0 ? 100.0 : weightSum / judgedCount * 100.0; } }
+        public int Count(Judgement j) { return counts[(int)j]; }
+
+        public void ShowToast(string text, double seconds = 4)
         {
             Toast = text;
-            ToastAt = Stopwatch.GetTimestamp();
+            ToastAt = now();
+            ToastSeconds = seconds;
         }
 
+        // Called once per rendered frame. Reads only new bridge events.
         public void Update()
         {
             if (Demo) { UpdateDemo(); return; }
 
-            bool wasConnected = Snap.Connected;
-            link.Read(Snap, events);
-            if (!Snap.Connected)
+            Status = reader.Poll(events);
+            double t = now();
+
+            if (reader.LostEvents > 0)
             {
-                if (wasConnected) { haveLevel = false; Chart = null; }
-                return;
+                bool wasRec = Recorder.State == RecorderState.Recording;
+                Recorder.StopOnDataLoss(reader.LostEvents);
+                if (wasRec) { ShowToast(Recorder.LastError, 8); AfterSave(); }
+                snapNext = true;
             }
 
-            if (!Snap.InLevel)
+            if (reader.GameExited || reader.GameRestarted)
             {
-                haveLevel = false;
-                JumpHeld = false;
-                return;
+                if (Recorder.State == RecorderState.Recording)
+                {
+                    Recorder.Stop(reader.GameExited ? "game exited" : "game restarted");
+                    ReportStop();
+                }
+                LeaveLevel();
             }
 
-            string key = ChartStore.KeyFor(Snap.LevelId, Snap.LevelName);
-            if (!haveLevel || key != ChartKey) EnterLevel(key);
+            if (events.Count > 0) lastEventAt = t;
+            for (int i = 0; i < events.Count; i++) Handle(events[i]);
 
-            foreach (var e in events) HandleEvent(e);
+            // Paused or minimized game: process alive, telemetry quiet. Not an exit.
+            GameIdle = Connected && InLevel && t - lastEventAt > StaleAfter;
+            if (!Connected) { InLevel = false; JumpHeld = false; }
 
-            UpdateDisplayTick();
+            UpdateDisplayTick(t);
             MarkMisses();
         }
 
-        private void EnterLevel(string key)
+        private void Handle(BridgeEvent e)
         {
-            haveLevel = true;
-            ChartKey = key;
-            Title = string.IsNullOrEmpty(Snap.LevelName) ? key : Snap.LevelName;
-            Chart = ChartStore.Load(key);
-            recording.Clear();
-            LastClear = null;
+            bool wasRecording = Recorder.State == RecorderState.Recording;
+            Recorder.OnEvent(e);
+            if (wasRecording && Recorder.State != RecorderState.Recording) ReportStop();
+
+            switch (e.Type)
+            {
+                case BridgeEventType.LevelInit:
+                    EnterLevel(e);
+                    Observe(e, true);
+                    break;
+
+                case BridgeEventType.State:
+                    if (!InLevel || e.LevelId != LevelId || e.LevelName != LevelName) EnterLevel(e); // attached mid-level
+                    Observe(e, false);
+                    break;
+
+                case BridgeEventType.Reset:
+                    Completed = false;
+                    Observe(e, true);
+                    OnReset((int)e.Frame);
+                    break;
+
+                case BridgeEventType.PracticeChanged:
+                    Observe(e, false);
+                    break;
+
+                case BridgeEventType.Input:
+                    if (e.Button != Protocol.JumpButton || e.PlayerTwo || e.Down == JumpHeld) break;
+                    JumpHeld = e.Down;
+                    if (e.Down) Judge((int)e.Frame);
+                    break;
+
+                case BridgeEventType.Complete:
+                    Completed = true;
+                    Observe(e, false);
+                    break;
+
+                case BridgeEventType.Quit:
+                    LeaveLevel();
+                    break;
+            }
+        }
+
+        private void Observe(BridgeEvent e, bool snap)
+        {
+            Flags = e.Flags;
+            if (e.Tps > 1) Tps = e.Tps;
+            lastFrame = e.Frame;
+            lastFrameAt = now();
+            active = e.Active;
+            if (snap) snapNext = true;
+        }
+
+        private void EnterLevel(BridgeEvent e)
+        {
+            InLevel = true;
+            Completed = false;
+            LevelId = e.LevelId;
+            LevelName = e.LevelName ?? "";
+            Title = LevelName.Length > 0 ? LevelName : ("Level " + LevelId);
+            JumpHeld = false;
             Combo = MaxCombo = 0;
             LastJudge = Judgement.None;
-            lastResetCount = Snap.ResetCount;
-            DisplayTick = Snap.Tick;
+            LoadChartForLevel();
+        }
+
+        private void LeaveLevel()
+        {
+            InLevel = false;
             JumpHeld = false;
-        }
-
-        private void HandleEvent(GameEvent e)
-        {
-            switch (e.Kind)
-            {
-                case EventKind.LevelStart:
-                    EnterLevel(ChartStore.KeyFor(Snap.LevelId, Snap.LevelName));
-                    break;
-
-                case EventKind.Input:
-                    if (e.Button != 1 || e.Player2) break; // single lane: player 1 jump only
-                    JumpHeld = e.Down;
-                    recording.Add(new InputEv((int)e.Tick, e.Down));
-                    if (e.Down) Judge((int)e.Tick);
-                    break;
-
-                case EventKind.Reset:
-                    OnReset((int)e.Tick);
-                    break;
-
-                case EventKind.Death:
-                    Combo = 0;
-                    break;
-
-                case EventKind.Complete:
-                    OnComplete();
-                    break;
-            }
-        }
-
-        // zBot's rule: everything at or after the respawn tick is discarded, and a held
-        // button is released at the respawn tick, so practice runs merge into one clean timeline.
-        private void OnReset(int resetTick)
-        {
-            recording.RemoveAll(delegate(InputEv ev) { return ev.Tick >= resetTick; });
-            if (recording.Count > 0 && recording[recording.Count - 1].Down)
-                recording.Add(new InputEv(resetTick, false));
-            JumpHeld = false;
-            Combo = 0;
-            LastJudge = Judgement.None;
-            if (Chart != null)
-            {
-                foreach (var n in Chart.Notes)
-                    if (n.Tick >= resetTick) n.Judge = Judgement.None;
-            }
-            DisplayTick = resetTick;
-        }
-
-        private void OnComplete()
-        {
-            if (recording.Count == 0) return;
-            var clear = Chart.FromInputs(recording, Snap.Tps);
-            clear.Title = Title;
-            clear.Source = Snap.Practice ? "practice clear" : "clear";
-            LastClear = clear;
-            if (Chart == null)
-            {
-                ChartStore.Save(ChartKey, clear);
-                Chart = ChartStore.Load(ChartKey) ?? clear;
-                ShowToast("Chart saved from your clear (" + clear.Notes.Count + " clicks)");
-            }
-            else
-            {
-                ShowToast("Clear recorded. Settings > Use last clear to replace the chart.");
-            }
-        }
-
-        public bool UseLastClear()
-        {
-            if (LastClear == null || ChartKey == null) return false;
-            ChartStore.Save(ChartKey, LastClear);
-            Chart = ChartStore.Load(ChartKey) ?? LastClear;
-            ShowToast("Chart replaced with your last clear");
-            return true;
-        }
-
-        public void DeleteChart()
-        {
-            if (ChartKey == null) return;
-            ChartStore.Delete(ChartKey);
+            Completed = false;
             Chart = null;
-            ShowToast("Chart deleted for this level");
+            ChartPath = null;
+            Title = "";
+            ResetJudging();
+        }
+
+        // Cues only for a replay whose level ID and name both match.
+        public void LoadChartForLevel()
+        {
+            string path;
+            var r = ReplayStore.FindLatest(LevelId, LevelName, out path);
+            Chart = r != null ? Chart.FromReplay(r) : null;
+            ChartPath = path;
+            ResetJudging();
+        }
+
+        private void UpdateDisplayTick(double t)
+        {
+            double est = lastFrame;
+            if (active && !Completed) est += Math.Min(Math.Max(0, t - lastFrameAt), MaxExtrapolate) * Tps;
+            if (snapNext || est < DisplayTick - 3) { DisplayTick = est; snapNext = false; }
+            else if (est > DisplayTick) DisplayTick = est;
+        }
+
+        // ---------------- Recording ----------------
+
+        public void ToggleRecord()
+        {
+            switch (Recorder.State)
+            {
+                case RecorderState.Idle:
+                    if (Recorder.Arm(Connected))
+                        ShowToast(Practice && InLevel
+                            ? "Armed. Restart the level (practice) to start recording."
+                            : "Armed. Enter practice mode at the start of the level to record.", 6);
+                    else ShowToast(Recorder.LastError, 6);
+                    break;
+                case RecorderState.Armed:
+                    Recorder.Disarm();
+                    ShowToast("Recording disarmed");
+                    break;
+                case RecorderState.Recording:
+                    Recorder.Stop("stopped");
+                    ReportStop();
+                    break;
+            }
+        }
+
+        public void RetrySave()
+        {
+            if (Recorder.PendingReplay == null) { ShowToast("Nothing waiting to be saved"); return; }
+            if (Recorder.RetryPendingSave()) { ShowToast("Saved " + System.IO.Path.GetFileName(Recorder.LastSavedPath)); AfterSave(); }
+            else ShowToast(Recorder.LastError, 8);
+        }
+
+        private string lastReportedPath;
+
+        private void ReportStop()
+        {
+            if (Recorder.PendingReplay == null && Recorder.LastSavedPath != null && Recorder.LastSavedPath != lastReportedPath)
+            {
+                lastReportedPath = Recorder.LastSavedPath;
+                ShowToast(Recorder.LastError ?? ("Saved " + Recorder.Count + " inputs: " + System.IO.Path.GetFileName(Recorder.LastSavedPath)), 6);
+                AfterSave();
+            }
+            else if (Recorder.LastError != null) ShowToast(Recorder.LastError, 8);
+        }
+
+        private void AfterSave()
+        {
+            if (InLevel) LoadChartForLevel();
         }
 
         public void Import(string path)
         {
             string err;
             var m = GdrImport.Load(path, out err);
-            if (m == null) { ShowToast(err); return; }
-            var chart = Chart.FromInputs(m.Inputs, 240f);
-            chart.Title = string.IsNullOrEmpty(m.LevelName) ? System.IO.Path.GetFileNameWithoutExtension(path) : m.LevelName;
-            chart.Source = "gdr: " + System.IO.Path.GetFileName(path) + (m.Bot.Length > 0 ? " (" + m.Bot + ")" : "");
+            if (m == null) { ShowToast(err, 6); return; }
 
-            string key;
-            if (m.LevelId > 0) key = ChartStore.KeyFor(m.LevelId, m.LevelName);
-            else if (haveLevel && ChartKey != null) key = ChartKey;
-            else key = ChartStore.KeyFor(0, chart.Title);
-
-            ChartStore.Save(key, chart);
-            if (key == ChartKey) Chart = ChartStore.Load(key) ?? chart;
-            ShowToast("Imported " + chart.Notes.Count + " clicks for " + chart.Title);
+            var replay = new Replay();
+            if (InLevel && (m.LevelId == 0 || m.LevelId == LevelId))
+            {
+                replay.LevelId = LevelId;
+                replay.LevelName = LevelName;
+            }
+            else
+            {
+                replay.LevelId = m.LevelId;
+                replay.LevelName = m.LevelName.Length > 0 ? m.LevelName : System.IO.Path.GetFileNameWithoutExtension(path);
+            }
+            m.Inputs.Sort(delegate(InputEv a, InputEv b) { return a.Frame.CompareTo(b.Frame); });
+            replay.Inputs = m.Inputs;
+            try
+            {
+                string saved = ReplayStore.Save(replay, DateTime.Now);
+                ShowToast("Imported " + replay.Inputs.Count + " inputs for " + replay.LevelName, 6);
+                if (InLevel && replay.LevelId == LevelId && replay.LevelName == LevelName) LoadChartForLevel();
+                else ChartPathHint = saved;
+            }
+            catch (Exception ex) { ShowToast("Import failed: " + ex.Message, 6); }
         }
 
-        private void UpdateDisplayTick()
-        {
-            double est = Snap.Tick;
-            bool running = !Snap.Paused && !Snap.Dead && !Snap.Completed;
-            if (running && Snap.QpcFreq > 0)
-            {
-                double ahead = (Stopwatch.GetTimestamp() - Snap.Qpc) / (double)Snap.QpcFreq;
-                if (ahead < 0) ahead = 0;
-                if (ahead > 0.05) ahead = 0.05; // game stalled: don't run away
-                est += ahead * Snap.Tps;
-            }
+        public string ChartPathHint;
 
-            if (Snap.ResetCount != lastResetCount || est < DisplayTick - 3)
-            {
-                lastResetCount = Snap.ResetCount;
-                DisplayTick = est;
-            }
-            else if (est > DisplayTick)
-            {
-                DisplayTick = est;
-            }
-        }
+        // ---------------- Judging ----------------
 
-        private void Judge(int tick)
+        private int WindowTicks { get { return (int)Math.Ceiling(MehMs / 1000.0 * Tps); } }
+
+        private void Judge(int frame)
         {
             if (Chart == null || CuesHidden) return;
-            double tps = Tps;
-            int window = (int)Math.Ceiling(MehMs / 1000.0 * tps);
+            int window = WindowTicks;
             Note best = null;
             int bestDist = int.MaxValue;
-            foreach (var n in Chart.Notes)
+            for (int i = Chart.LowerBound(frame - window); i < Chart.Notes.Count; i++)
             {
-                if (n.Tick > tick + window) break;
-                if (n.Judge != Judgement.None || n.Tick < tick - window) continue;
-                int dist = Math.Abs(n.Tick - tick);
+                var n = Chart.Notes[i];
+                if (n.Tick > frame + window) break;
+                if (n.Judge != Judgement.None) continue;
+                int dist = Math.Abs(n.Tick - frame);
                 if (dist < bestDist) { best = n; bestDist = dist; }
             }
             if (best == null) return;
 
-            double deltaMs = (tick - best.Tick) / tps * 1000.0;
+            double deltaMs = (frame - best.Tick) / Tps * 1000.0;
             double a = Math.Abs(deltaMs);
-            best.Judge = a <= PerfectMs ? Judgement.Perfect
-                : a <= GreatMs ? Judgement.Great
-                : a <= GoodMs ? Judgement.Good
-                : Judgement.Meh;
+            SetJudge(best, a <= PerfectMs ? Judgement.Perfect : a <= GreatMs ? Judgement.Great : a <= GoodMs ? Judgement.Good : Judgement.Meh);
             Combo++;
             if (Combo > MaxCombo) MaxCombo = Combo;
-            SetLast(best.Judge, deltaMs);
+            LastJudge = best.Judge;
+            LastDeltaMs = deltaMs;
+            LastJudgeAt = now();
         }
 
+        // Advances a cursor; amortised O(1) per frame instead of scanning the chart.
         private void MarkMisses()
         {
-            // After completion the whole chart is in the past; don't count it as missed.
-            if (Chart == null || CuesHidden || Snap.Completed) return;
-            double tps = Tps;
-            double limit = DisplayTick - MehMs / 1000.0 * tps;
-            foreach (var n in Chart.Notes)
+            if (Chart == null || CuesHidden || Completed || !InLevel && !Demo) return;
+            double limit = DisplayTick - WindowTicks;
+            var notes = Chart.Notes;
+            while (missCursor < notes.Count && notes[missCursor].Tick < limit)
             {
-                if (n.Tick >= limit) break;
+                var n = notes[missCursor];
                 if (n.Judge == Judgement.None)
                 {
-                    n.Judge = Judgement.Miss;
+                    SetJudge(n, Judgement.Miss);
                     Combo = 0;
-                    SetLast(Judgement.Miss, 0);
+                    LastJudge = Judgement.Miss;
+                    LastDeltaMs = 0;
+                    LastJudgeAt = now();
                 }
+                missCursor++;
             }
         }
 
-        private void SetLast(Judgement j, double deltaMs)
+        private void SetJudge(Note n, Judgement j)
         {
-            LastJudge = j;
-            LastDeltaMs = deltaMs;
-            LastJudgeAt = Stopwatch.GetTimestamp();
-        }
-
-        public void GetStats(out double accuracy, out int judged, out int[] counts)
-        {
-            counts = new int[6];
-            judged = 0;
-            double sum = 0;
-            if (Chart != null)
+            if (n.Judge != Judgement.None) Uncount(n.Judge);
+            n.Judge = j;
+            if (j != Judgement.None)
             {
-                foreach (var n in Chart.Notes)
-                {
-                    if (n.Judge == Judgement.None) continue;
-                    counts[(int)n.Judge]++;
-                    judged++;
-                    sum += Weight(n.Judge);
-                }
+                counts[(int)j]++;
+                judgedCount++;
+                weightSum += Weight(j);
             }
-            accuracy = judged == 0 ? 100.0 : sum / judged * 100.0;
+        }
+
+        private void Uncount(Judgement j)
+        {
+            counts[(int)j]--;
+            judgedCount--;
+            weightSum -= Weight(j);
+        }
+
+        // Respawn at frame F: notes from F onward become playable again (event-driven, not per frame).
+        private void OnReset(int f)
+        {
+            JumpHeld = false;
+            Combo = 0;
+            LastJudge = Judgement.None;
+            if (Chart == null) return;
+            if (f <= 1) { ResetJudging(); return; }
+            int idx = Chart.LowerBound(f);
+            for (int i = idx; i < Chart.Notes.Count; i++)
+            {
+                var n = Chart.Notes[i];
+                if (n.Judge != Judgement.None) { Uncount(n.Judge); n.Judge = Judgement.None; }
+            }
+            if (missCursor > idx) missCursor = idx;
+        }
+
+        private void ResetJudging()
+        {
+            Array.Clear(counts, 0, counts.Length);
+            judgedCount = 0;
+            weightSum = 0;
+            missCursor = 0;
+            Combo = 0;
+            if (Chart != null) foreach (var n in Chart.Notes) n.Judge = Judgement.None;
         }
 
         private static double Weight(Judgement j)
@@ -311,7 +416,7 @@ namespace Sync
             Demo = true;
             var rnd = new Random(7);
             var inputs = new List<InputEv>();
-            double beat = 60.0 / 150.0 * 240.0; // 150 BPM in ticks
+            double beat = 60.0 / 150.0 * 240.0;
             double t = 240 * 2;
             while (t < 240 * 60)
             {
@@ -322,46 +427,49 @@ namespace Sync
                 else t += beat;
             }
             Chart = Chart.FromInputs(inputs, 240f);
-            Chart.Title = "Demo";
-            ChartKey = null;
             Title = "Demo (Space / Z / X to click)";
-            Combo = MaxCombo = 0;
+            Tps = 240;
+            ResetJudging();
             LastJudge = Judgement.None;
             JumpHeld = false;
-            Snap = new GameSnapshot { Connected = true, Flags = ShmLayout.FlagInLevel, Tps = 240f };
-            demoStart = Stopwatch.GetTimestamp();
+            demoStart = now();
             DisplayTick = 0;
         }
 
         public void StopDemo()
         {
             Demo = false;
-            Chart = null;
-            haveLevel = false;
-            Snap = new GameSnapshot();
+            LeaveLevel();
         }
 
         public void DemoInput(bool down)
         {
-            if (!Demo) return;
+            if (!Demo || down == JumpHeld) return;
             JumpHeld = down;
             if (down) Judge((int)DisplayTick);
         }
 
         private void UpdateDemo()
         {
-            DisplayTick = (Stopwatch.GetTimestamp() - demoStart) / (double)Stopwatch.Frequency * 240.0;
-            Snap.Tick = (uint)DisplayTick;
+            DisplayTick = (now() - demoStart) * 240.0;
             MarkMisses();
             if (Chart != null && DisplayTick > Chart.LastTick + 480)
             {
-                double acc; int judged; int[] counts;
-                GetStats(out acc, out judged, out counts);
+                double acc = Accuracy;
                 StopDemo();
                 ShowToast("Demo finished: " + acc.ToString("0.00") + "%");
             }
         }
 
-        public void Dispose() { link.Dispose(); }
+        // Closing the guide saves an active take.
+        public void Shutdown()
+        {
+            if (Recorder.State == RecorderState.Recording) Recorder.Stop("guide closed");
+        }
+
+        public void Dispose()
+        {
+            reader.Dispose();
+        }
     }
 }

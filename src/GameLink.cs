@@ -1,167 +1,206 @@
 using System;
 using System.Collections.Generic;
 using System.Diagnostics;
-using System.Runtime.InteropServices;
+using System.IO;
+using System.IO.MemoryMappedFiles;
 using System.Text;
+using System.Threading;
 
 namespace Sync
 {
-    // Must match the Shared struct in bridge/src/main.cpp.
-    internal static class ShmLayout
+    internal enum LinkStatus
     {
-        public const string Name = "Local\\SYNC_GD_Bridge_v1";
-        public const uint Magic = 0x434E5953;
-        public const int MaxEvents = 512;
-        public const int HeaderSize = 128;
-        public const int Size = HeaderSize + MaxEvents * 8;
-
-        public const int OffMagic = 0, OffVersion = 4, OffSeq = 8, OffFlags = 12, OffQpc = 16, OffQpcFreq = 24,
-            OffLevelId = 32, OffTick = 36, OffTps = 40, OffResetCount = 44, OffResetTick = 48,
-            OffEventCount = 52, OffAttempt = 56, OffLevelName = 64, OffEvents = 128;
-
-        public const uint FlagInLevel = 1, FlagPractice = 2, FlagDead = 4, FlagPaused = 8, FlagPlatformer = 16, FlagCompleted = 32;
+        NoBridge,          // mapping not found (game or bridge not running)
+        Connected,
+        IncompatibleVersion
     }
 
-    internal enum EventKind : byte { Input = 0, Reset = 1, Death = 2, Complete = 3, LevelStart = 4 }
-
-    internal struct GameEvent
+    // Reads the bridge's event ring. Single reader, never writes to the mapping.
+    internal sealed class BridgeReader : IDisposable
     {
-        public uint Tick;
-        public EventKind Kind;
-        public byte Button;
-        public bool Down;
-        public bool Player2;
-    }
+        private readonly string mappingName;
+        private readonly Func<int, bool> isProcessAlive;
+        private readonly Func<double> now;
 
-    internal sealed class GameSnapshot
-    {
-        public bool Connected;
-        public uint Flags;
-        public long Qpc;
-        public long QpcFreq;
-        public int LevelId;
-        public uint Tick;
-        public float Tps = 240f;
-        public uint ResetCount;
-        public uint ResetTick;
-        public uint Attempt;
-        public string LevelName = "";
+        private MemoryMappedFile mmf;
+        private MemoryMappedViewAccessor view;
+        private readonly byte[] slotBuf = new byte[Protocol.SlotSize];   // reused for every event
+        private readonly byte[] nameBytes = new byte[Protocol.LevelNameSize];
+        private ulong cursor;            // last consumed sequence
+        private int pid;
+        private double nextRetry;
+        private double nextPidCheck;
 
-        public bool InLevel { get { return Connected && (Flags & ShmLayout.FlagInLevel) != 0; } }
-        public bool Practice { get { return (Flags & ShmLayout.FlagPractice) != 0; } }
-        public bool Dead { get { return (Flags & ShmLayout.FlagDead) != 0; } }
-        public bool Paused { get { return (Flags & ShmLayout.FlagPaused) != 0; } }
-        public bool Completed { get { return (Flags & ShmLayout.FlagCompleted) != 0; } }
-        public bool Platformer { get { return (Flags & ShmLayout.FlagPlatformer) != 0; } }
+        public LinkStatus Status { get; private set; }
+        public int GamePid { get { return pid; } }
+        public uint BridgeBuild { get; private set; }
+        public string LevelName { get; private set; }   // cached; decoded only when bytes change
 
-        public GameSnapshot Clone() { return (GameSnapshot)MemberwiseClone(); }
-    }
+        // Set by Poll; the caller handles them and they reset on the next Poll.
+        public bool GameExited { get; private set; }     // the bridge's process is gone
+        public bool GameRestarted { get; private set; }  // a new game process took over the mapping
+        public ulong LostEvents { get; private set; }    // > 0: ring overflowed, events were lost
 
-    // Reads the SYNC Bridge mod's shared memory without blocking the game (seqlock reader).
-    internal sealed class GameLink : IDisposable
-    {
-        private IntPtr mapping = IntPtr.Zero;
-        private IntPtr view = IntPtr.Zero;
-        private readonly byte[] buf = new byte[ShmLayout.Size];
-        private uint lastEventCount;
-        private bool primed;
-        private long nextOpenAttempt;
-        private long nextProcessCheck;
+        public BridgeReader() : this(Protocol.MappingName, null, null) { }
 
-        public bool Read(GameSnapshot snap, List<GameEvent> newEvents)
+        public BridgeReader(string mappingName, Func<int, bool> isProcessAlive, Func<double> clock)
         {
-            newEvents.Clear();
-            long now = Stopwatch.GetTimestamp();
-
-            if (view == IntPtr.Zero)
-            {
-                if (now < nextOpenAttempt) { snap.Connected = false; return false; }
-                nextOpenAttempt = now + Stopwatch.Frequency; // retry once a second
-                if (!TryOpen()) { snap.Connected = false; return false; }
-            }
-
-            // Our own handle keeps the mapping alive after GD exits, so check the process too.
-            if (now >= nextProcessCheck)
-            {
-                nextProcessCheck = now + Stopwatch.Frequency * 2;
-                if (!GameRunning()) { Close(); snap.Connected = false; return false; }
-            }
-
-            bool ok = false;
-            for (int attempt = 0; attempt < 8 && !ok; attempt++)
-            {
-                int s1 = Marshal.ReadInt32(view, ShmLayout.OffSeq);
-                if ((s1 & 1) != 0) continue;
-                Marshal.Copy(view, buf, 0, ShmLayout.Size);
-                Thread_MemoryBarrier();
-                int s2 = Marshal.ReadInt32(view, ShmLayout.OffSeq);
-                ok = s1 == s2;
-            }
-            if (!ok) return snap.Connected; // keep previous snapshot this frame
-
-            if (BitConverter.ToUInt32(buf, ShmLayout.OffMagic) != ShmLayout.Magic) { snap.Connected = false; return false; }
-
-            snap.Connected = true;
-            snap.Flags = BitConverter.ToUInt32(buf, ShmLayout.OffFlags);
-            snap.Qpc = BitConverter.ToInt64(buf, ShmLayout.OffQpc);
-            snap.QpcFreq = BitConverter.ToInt64(buf, ShmLayout.OffQpcFreq);
-            snap.LevelId = BitConverter.ToInt32(buf, ShmLayout.OffLevelId);
-            snap.Tick = BitConverter.ToUInt32(buf, ShmLayout.OffTick);
-            float tps = BitConverter.ToSingle(buf, ShmLayout.OffTps);
-            snap.Tps = tps > 1f ? tps : 240f;
-            snap.ResetCount = BitConverter.ToUInt32(buf, ShmLayout.OffResetCount);
-            snap.ResetTick = BitConverter.ToUInt32(buf, ShmLayout.OffResetTick);
-            snap.Attempt = BitConverter.ToUInt32(buf, ShmLayout.OffAttempt);
-            int nameLen = 0;
-            while (nameLen < 64 && buf[ShmLayout.OffLevelName + nameLen] != 0) nameLen++;
-            snap.LevelName = Encoding.UTF8.GetString(buf, ShmLayout.OffLevelName, nameLen);
-
-            uint count = BitConverter.ToUInt32(buf, ShmLayout.OffEventCount);
-            if (!primed || count < lastEventCount) { lastEventCount = count; primed = true; }
-            if (count - lastEventCount > ShmLayout.MaxEvents) lastEventCount = count - ShmLayout.MaxEvents;
-            for (uint i = lastEventCount; i != count; i++)
-            {
-                int off = ShmLayout.OffEvents + (int)(i % ShmLayout.MaxEvents) * 8;
-                var e = new GameEvent
-                {
-                    Tick = BitConverter.ToUInt32(buf, off),
-                    Kind = (EventKind)buf[off + 4],
-                    Button = buf[off + 5],
-                    Down = buf[off + 6] != 0,
-                    Player2 = buf[off + 7] != 0
-                };
-                newEvents.Add(e);
-            }
-            lastEventCount = count;
-            return true;
+            this.mappingName = mappingName;
+            this.isProcessAlive = isProcessAlive ?? DefaultAlive;
+            now = clock ?? DefaultClock;
+            LevelName = "";
         }
 
-        private static void Thread_MemoryBarrier() { System.Threading.Thread.MemoryBarrier(); }
+        private static double DefaultClock() { return Stopwatch.GetTimestamp() / (double)Stopwatch.Frequency; }
 
-        private static bool GameRunning()
+        private static bool DefaultAlive(int p)
         {
-            Process[] ps = Process.GetProcessesByName("GeometryDash");
-            bool any = ps.Length > 0;
-            foreach (var p in ps) p.Dispose();
-            return any;
+            try
+            {
+                using (var proc = Process.GetProcessById(p)) return !proc.HasExited;
+            }
+            catch (Exception) { return false; }
+        }
+
+        // Appends new events to 'output' (cleared first). Cheap when nothing changed:
+        // one header read per call.
+        public LinkStatus Poll(List<BridgeEvent> output)
+        {
+            output.Clear();
+            GameExited = false;
+            GameRestarted = false;
+            LostEvents = 0;
+            double t = now();
+
+            if (view == null)
+            {
+                if (t < nextRetry) return Status = LinkStatus.NoBridge;
+                nextRetry = t + 1.0;
+                if (!TryOpen()) return Status = LinkStatus.NoBridge;
+            }
+
+            uint magic = view.ReadUInt32(Protocol.HMagic);
+            Thread.MemoryBarrier();
+            if (magic != Protocol.Magic) return Status = LinkStatus.NoBridge; // being (re)initialised
+            if (view.ReadUInt32(Protocol.HVersion) != Protocol.Version) return Status = LinkStatus.IncompatibleVersion;
+
+            int headerPid = view.ReadInt32(Protocol.HPid);
+            if (headerPid != pid)
+            {
+                // First attach or a new game process: start at the newest event, never replay history.
+                if (pid != 0) GameRestarted = true;
+                pid = headerPid;
+                BridgeBuild = view.ReadUInt32(Protocol.HBuild);
+                cursor = ReadPublished();
+                nextPidCheck = t + 1.0;
+                return Status = LinkStatus.Connected;
+            }
+
+            if (t >= nextPidCheck)
+            {
+                nextPidCheck = t + 1.0;
+                if (!isProcessAlive(pid))
+                {
+                    GameExited = true;
+                    Close();
+                    pid = 0;
+                    return Status = LinkStatus.NoBridge;
+                }
+            }
+
+            ulong published = ReadPublished();
+            if (published < cursor) cursor = published; // writer reset under the same pid
+            if (published - cursor > Protocol.SlotCount)
+            {
+                LostEvents = published - cursor - Protocol.SlotCount;
+                cursor = published;
+                return Status = LinkStatus.Connected;
+            }
+
+            for (ulong s = cursor + 1; s <= published; s++)
+            {
+                long off = Protocol.SlotOffset(s);
+                ulong s1 = view.ReadUInt64(off + Protocol.ESeq);
+                Thread.MemoryBarrier();
+                if (s1 != s)
+                {
+                    // 0 = being written (cannot happen before the header publish) or overwritten by a newer lap.
+                    LostEvents = Math.Max(1UL, published - s + 1);
+                    cursor = published;
+                    break;
+                }
+                view.ReadArray(off, slotBuf, 0, Protocol.SlotSize);
+                Thread.MemoryBarrier();
+                ulong s2 = view.ReadUInt64(off + Protocol.ESeq);
+                if (s2 != s || BitConverter.ToUInt64(slotBuf, Protocol.ESeq) != s)
+                {
+                    LostEvents = Math.Max(1UL, published - s + 1);
+                    cursor = published;
+                    break;
+                }
+                output.Add(Parse(s));
+                cursor = s;
+            }
+            return Status = LinkStatus.Connected;
+        }
+
+        private ulong ReadPublished()
+        {
+            ulong v = view.ReadUInt64(Protocol.HPublishedSeq);
+            Thread.MemoryBarrier();
+            return v;
+        }
+
+        private BridgeEvent Parse(ulong seq)
+        {
+            var e = new BridgeEvent
+            {
+                Seq = seq,
+                Type = (BridgeEventType)BitConverter.ToUInt32(slotBuf, Protocol.EType),
+                Frame = BitConverter.ToUInt32(slotBuf, Protocol.EFrame),
+                LevelId = BitConverter.ToInt32(slotBuf, Protocol.ELevelId),
+                Flags = BitConverter.ToUInt32(slotBuf, Protocol.EFlags),
+                Button = BitConverter.ToUInt32(slotBuf, Protocol.EButton),
+                Down = BitConverter.ToUInt32(slotBuf, Protocol.EDown) != 0,
+                Tps = BitConverter.ToDouble(slotBuf, Protocol.ETps)
+            };
+            UpdateName();
+            e.LevelName = LevelName;
+            return e;
+        }
+
+        private void UpdateName()
+        {
+            bool same = true;
+            for (int i = 0; i < Protocol.LevelNameSize; i++)
+            {
+                byte b = slotBuf[Protocol.ELevelName + i];
+                if (b != nameBytes[i]) { same = false; nameBytes[i] = b; }
+            }
+            if (same && LevelName != null) return;
+            int len = 0;
+            while (len < Protocol.LevelNameSize && nameBytes[len] != 0) len++;
+            LevelName = Encoding.UTF8.GetString(nameBytes, 0, len);
         }
 
         private bool TryOpen()
         {
-            mapping = Native.OpenFileMapping(Native.FILE_MAP_READ, false, ShmLayout.Name);
-            if (mapping == IntPtr.Zero) return false;
-            view = Native.MapViewOfFile(mapping, Native.FILE_MAP_READ, 0, 0, new UIntPtr((uint)ShmLayout.Size));
-            if (view == IntPtr.Zero) { Native.CloseHandle(mapping); mapping = IntPtr.Zero; return false; }
-            primed = false;
-            return true;
+            try
+            {
+                mmf = MemoryMappedFile.OpenExisting(mappingName, MemoryMappedFileRights.Read);
+                view = mmf.CreateViewAccessor(0, Protocol.MappingSize, MemoryMappedFileAccess.Read);
+                pid = 0; // forces a cursor reset on the first read
+                return true;
+            }
+            catch (FileNotFoundException) { Close(); return false; }
+            catch (IOException) { Close(); return false; }
+            catch (UnauthorizedAccessException) { Close(); return false; }
         }
 
         private void Close()
         {
-            if (view != IntPtr.Zero) Native.UnmapViewOfFile(view);
-            if (mapping != IntPtr.Zero) Native.CloseHandle(mapping);
-            view = IntPtr.Zero;
-            mapping = IntPtr.Zero;
+            if (view != null) { view.Dispose(); view = null; }
+            if (mmf != null) { mmf.Dispose(); mmf = null; }
         }
 
         public void Dispose() { Close(); }

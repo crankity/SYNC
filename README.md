@@ -8,22 +8,52 @@ The SYNC window is **hidden from screen capture**, so OBS, Discord screen share,
 ## How it fits together
 
 ```
-Geometry Dash + SYNC Bridge (Geode mod)  --shared memory-->  SYNC.exe (capture-hidden overlay)
-   physics tick, level, practice/death,                       falling circles, judgements,
-   your own clicks (read-only)                                charts, recording, import
+Geometry Dash + SYNC Bridge (Geode mod)  --Local\CircleGuide-v1-->  SYNC.exe (capture-hidden overlay)
+   simulation frame, level, practice/          memory-mapped          falling circles, judgements,
+   pause/death, your own jump inputs           event ring             recorder, replay files
 ```
 
-- **SYNC Bridge** (`bridge/`) is a small read-only Geode mod for GD 2.2091. It shares the game's physics tick (`m_currentProgress`, 240 per second), the level, practice/pause/death state and your own button presses. It never presses buttons or changes gameplay.
+- **SYNC Bridge** (`bridge/`) is a small read-only Geode mod for GD 2.2091 / Geode 6.1.0. It never presses buttons or changes gameplay. It publishes:
+  - the simulation frame `PlayLayer::m_gameState.m_currentProgress` (240 TPS)
+  - level ID and name
+  - practice, paused, dead, platformer and active flags
+  - player one's jump presses and releases
+  - resets and checkpoint respawns, practice changes, completion and quitting
 - **SYNC.exe** (`src/`) is the overlay. It runs as a separate window, because anything drawn inside GD's own window would show up in recordings.
 
-Timing works the way zBot's does: every click is keyed to the physics tick, not to wall-clock time, so charts line up exactly across attempts, checkpoints and FPS settings.
+Timing works the way zBot's does: every click is keyed to the simulation frame, not to wall-clock time. Cues therefore line up exactly across attempts, checkpoints and FPS settings.
 
-## Getting charts
+### Protocol
 
-A chart is the list of click times for one level. They're stored in `%APPDATA%\SYNC\charts`.
+The bridge creates a named memory-mapped file, `Local\CircleGuide-v1`, using `CreateFileMappingW`. The exe opens it read-only.
 
-1. **Record one yourself.** Play the level (practice mode works) and finish it. Like zBot, SYNC throws away any clicks after each respawn point, so a practice run with checkpoints becomes one clean timeline. The first clear becomes the chart. Later clears can replace it from Settings > *Use last clear as chart*.
-2. **Import a macro.** Drag a `.gdr` replay (zBot 3, xdBot and other GDR v1 bots, in MessagePack or JSON) onto the lane.
+- **Header** (64 bytes): magic `0x31474343`, version 1, game PID, bridge build, and the latest published sequence number.
+- **Event ring**: 4096 slots of 128 bytes each. Each event holds its sequence number, type, frame, level ID, flags, button, down state, TPS and level name.
+
+One writer on the game's main thread publishes each event in this order:
+
+1. Set the slot's sequence number to 0.
+2. Write the payload.
+3. Issue a release fence.
+4. Write the slot's sequence number.
+5. Write the header's sequence number.
+
+The reader checks the slot's sequence number before and after copying each event, so it never accepts a torn or overwritten event. If it falls more than 4096 events behind, it stops recording with an error and saves what it has. State telemetry is sent at about 60 Hz from a scheduled callback; inputs and lifecycle events are always sent. A second running GD instance is refused rather than allowed to share the mapping.
+
+## Recording replays
+
+1. Press **Record** (⚙ or **Ctrl+Shift+R**) to arm the recorder. It refuses to arm without a working bridge connection.
+2. Start or restart the level in **practice mode**. The take begins at frame 0 or 1.
+3. Play it. When you respawn at a checkpoint on frame F, SYNC keeps the inputs before F and drops the rest, using a binary search to find the cut point. If you were still holding jump, it adds a release at F. Restarting from frame 0 clears the take. Dying doesn't stop recording.
+4. The take is saved when you press Stop, finish the level, quit it, leave practice mode, close SYNC, or exit the game. Pausing or alt-tabbing never stops it.
+
+Replays are saved as versioned JSON in `%APPDATA%\SYNC\replays\<level>_<id>_<timestamp>.cguide.json`. Each file holds `Version`, `LevelId`, `LevelName`, `Tps` and `Inputs` (`Frame`, `Down`). SYNC writes to a temp file first, then moves it into place.
+
+- Empty takes count as failed captures and aren't saved.
+- If saving fails, the take stays in memory until you use **Retry save**.
+- On loading, SYNC rejects files with the wrong version or TPS, an oversized file, negative or out-of-order frames, or bad entries.
+
+Cues appear only for the newest replay whose level ID **and** name match the level you're playing. You can also drag a `.gdr` macro (zBot 3, xdBot and other GDR v1 bots) onto the lane to import it as a replay.
 
 ## Install
 
@@ -33,7 +63,8 @@ A chart is the list of click times for one level. They're stored in `%APPDATA%\S
 
 ## Controls
 
-- **⚙** (top right): settings. Capture protection, always on top, practice-only mode, scroll speed, visual offset, opacity, demo, and chart management.
+- **⚙** (top right): settings. Record/Stop, Retry save, capture protection, always on top, practice-only mode, scroll speed, visual offset, opacity, demo, and the replays folder.
+- **Ctrl+Shift+R**: arm or stop recording.
 - Drag the lane to move it. Drag the bottom-right corner to resize.
 - **Ctrl+Shift+H**: show or hide the window.
 - **Ctrl+Shift+P**: turn capture protection on or off.
@@ -46,7 +77,18 @@ A chart is the list of click times for one level. They're stored in `%APPDATA%\S
 build.cmd
 ```
 
-This builds `build\SYNC.exe` with the C# compiler that ships with .NET Framework 4.x. The bridge mod is built by GitHub Actions (`.github/workflows/bridge.yml`) using the Geode SDK.
+This builds `build\SYNC.exe` with the C# compiler that ships with .NET Framework 4.x. The bridge mod is built by GitHub Actions (`.github/workflows/bridge.yml`) using the Geode SDK. The C++ struct sizes and offsets are checked at compile time.
+
+```
+tests\run-tests.cmd
+```
+
+This runs the test suite. A fake bridge writes the exact protocol, and the tests drive the real reader, recorder, session and replay store. They cover:
+
+- the full chain: press → event → recorder → checkpoint trim → Stop → file → reload → cue position
+- death, pause, game exit and restart, a missing bridge, and a version mismatch
+- buffer overflow, torn slots and duplicate inputs
+- empty takes, save failure and retry, and file validation
 
 ## Fair play
 

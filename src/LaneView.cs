@@ -1,5 +1,4 @@
 using System;
-using System.Diagnostics;
 using System.Drawing;
 using System.Drawing.Drawing2D;
 using System.Drawing.Text;
@@ -8,7 +7,8 @@ using System.Windows.Forms;
 namespace Sync
 {
     // Draws the single osu!mania-style lane: circles fall from the top and reach the
-    // ring at the bottom exactly on the tick you need to click.
+    // ring at the bottom exactly on the frame you need to click. Rendering only reads
+    // session state; it never touches the bridge. GDI objects and text are cached.
     internal sealed class LaneView : Control
     {
         public const int TopBar = 30;
@@ -22,9 +22,6 @@ namespace Sync
         public Rectangle CloseRect { get; private set; }
 
         private static readonly Color Bg = Color.FromArgb(10, 10, 14);
-        private static readonly Color LaneBg = Color.FromArgb(16, 16, 22);
-        private static readonly Color BarBg = Color.FromArgb(24, 24, 32);
-        private static readonly Color NoteFill = Color.FromArgb(222, 230, 240);
         private static readonly Color Muted = Color.FromArgb(150, 150, 170);
         private static readonly Color Accent = Color.FromArgb(120, 200, 255);
 
@@ -35,6 +32,29 @@ namespace Sync
         private readonly Font fontCombo = new Font("Segoe UI Semibold", 16f);
         private readonly Font fontIcon = new Font("Segoe UI Symbol", 11f);
         private readonly Font fontMsg = new Font("Segoe UI", 9.5f);
+
+        private readonly SolidBrush laneBrush = new SolidBrush(Color.FromArgb(16, 16, 22));
+        private readonly SolidBrush barBrush = new SolidBrush(Color.FromArgb(24, 24, 32));
+        private readonly SolidBrush noteBrush = new SolidBrush(Color.FromArgb(222, 230, 240));
+        private readonly SolidBrush missBrush = new SolidBrush(Color.FromArgb(90, 255, 90, 90));
+        private readonly SolidBrush holdBrush = new SolidBrush(Color.FromArgb(110, 200, 215, 235));
+        private readonly SolidBrush holdMissBrush = new SolidBrush(Color.FromArgb(50, 255, 90, 90));
+        private readonly SolidBrush mutedBrush = new SolidBrush(Muted);
+        private readonly SolidBrush whiteBrush = new SolidBrush(Color.White);
+        private readonly SolidBrush accentBrush = new SolidBrush(Accent);
+        private readonly SolidBrush scratch = new SolidBrush(Color.White); // color changed per use
+        private readonly Pen borderPen = new Pen(Color.FromArgb(60, 60, 80));
+        private readonly Pen gripPen = new Pen(Color.FromArgb(90, 90, 110));
+        private readonly StringFormat centered = new StringFormat { Alignment = StringAlignment.Center };
+        private readonly StringFormat centeredBoth = new StringFormat { Alignment = StringAlignment.Center, LineAlignment = StringAlignment.Center };
+        private readonly StringFormat ellipsis = new StringFormat { Trimming = StringTrimming.EllipsisCharacter, FormatFlags = StringFormatFlags.NoWrap };
+
+        // Text caches: rebuilt only when the underlying value changes.
+        private int accKey = -1; private string accText = "";
+        private int comboKey = -1; private string comboText = "";
+        private long countdownKey = -1; private string countdownText = "";
+        private int statusKey = -1; private string statusText = "";
+        private int elKey = int.MinValue; private string elText = "";
 
         public LaneView(Session session, Settings settings)
         {
@@ -56,18 +76,17 @@ namespace Sync
 
             int w = Width, h = Height;
             var lane = new Rectangle(0, TopBar, w, h - TopBar - StatusBar);
-            using (var b = new SolidBrush(LaneBg)) g.FillRectangle(b, lane);
+            g.FillRectangle(laneBrush, lane);
 
             double tps = session.Tps;
             float r = Math.Min(w * 0.36f, 52f);
             float cx = w / 2f;
             float receptorY = lane.Bottom - r - 16;
             float spawnY = lane.Top - r;
-            float pxPerMs = (receptorY - spawnY) / settings.ScrollMs;
             double cur = session.DisplayTick - settings.VisualOffsetMs / 1000.0 * tps;
 
             g.SetClip(lane);
-            DrawNotes(g, lane, cx, r, receptorY, pxPerMs, cur, tps);
+            DrawNotes(g, lane, cx, r, receptorY, spawnY, cur, tps);
             DrawReceptor(g, cx, receptorY, r);
             DrawJudgement(g, lane, cx, receptorY);
             DrawCountdown(g, lane, cx, receptorY, r, cur, tps);
@@ -79,74 +98,62 @@ namespace Sync
             DrawStatus(g, w, h);
             DrawToast(g, lane);
 
-            using (var pen = new Pen(Color.FromArgb(60, 60, 80))) g.DrawRectangle(pen, 0, 0, w - 1, h - 1);
-            using (var pen = new Pen(Color.FromArgb(90, 90, 110)))
-            {
-                g.DrawLine(pen, w - 4, h - 10, w - 10, h - 4);
-                g.DrawLine(pen, w - 4, h - 6, w - 6, h - 4);
-            }
+            g.DrawRectangle(borderPen, 0, 0, w - 1, h - 1);
+            g.DrawLine(gripPen, w - 4, h - 10, w - 10, h - 4);
+            g.DrawLine(gripPen, w - 4, h - 6, w - 6, h - 4);
         }
 
-        private void DrawNotes(Graphics g, Rectangle lane, float cx, float r, float receptorY, float pxPerMs, double cur, double tps)
+        private void DrawNotes(Graphics g, Rectangle lane, float cx, float r, float receptorY, float spawnY, double cur, double tps)
         {
             var chart = session.Chart;
             if (chart == null || session.CuesHidden) return;
 
+            float pxPerMs = (receptorY - spawnY) / settings.ScrollMs;
             double aheadTicks = (receptorY - lane.Top + r) / pxPerMs / 1000.0 * tps;
             double behindTicks = (lane.Bottom - receptorY + r) / pxPerMs / 1000.0 * tps;
 
-            using (var noteBrush = new SolidBrush(NoteFill))
-            using (var missBrush = new SolidBrush(Color.FromArgb(90, 255, 90, 90)))
-            using (var holdBrush = new SolidBrush(Color.FromArgb(110, 200, 215, 235)))
-            using (var holdMissBrush = new SolidBrush(Color.FromArgb(50, 255, 90, 90)))
+            // Binary search to the first possibly visible note (holds can start earlier).
+            int start = chart.LowerBound(cur - behindTicks - chart.MaxHoldTicks);
+            var notes = chart.Notes;
+            for (int i = start; i < notes.Count; i++)
             {
-                foreach (var n in chart.Notes)
+                var n = notes[i];
+                if (n.Tick > cur + aheadTicks) break;
+                if (n.EndTick < cur - behindTicks) continue;
+
+                bool hit = n.Judge != Judgement.None && n.Judge != Judgement.Miss;
+                bool miss = n.Judge == Judgement.Miss;
+                float yHead = LaneMath.NoteY(n.Tick, cur, tps, receptorY, spawnY, settings.ScrollMs);
+
+                if (n.IsHold)
                 {
-                    if (n.EndTick < cur - behindTicks) continue;
-                    if (n.Tick > cur + aheadTicks) break;
-
-                    bool hit = n.Judge != Judgement.None && n.Judge != Judgement.Miss;
-                    bool miss = n.Judge == Judgement.Miss;
-                    float yHead = Y(n.Tick, cur, tps, receptorY, pxPerMs);
-
-                    if (n.IsHold)
+                    float yTail = LaneMath.NoteY(n.EndTick, cur, tps, receptorY, spawnY, settings.ScrollMs);
+                    float bodyBottom = hit ? Math.Min(yHead, receptorY) : yHead;
+                    if (bodyBottom > yTail)
                     {
-                        float yTail = Y(n.EndTick, cur, tps, receptorY, pxPerMs);
-                        float bodyBottom = hit ? Math.Min(yHead, receptorY) : yHead;
-                        if (bodyBottom > yTail)
-                        {
-                            float bw = r * 1.25f;
-                            var body = new RectangleF(cx - bw / 2, yTail, bw, bodyBottom - yTail);
-                            using (var path = Rounded(body, bw / 2)) g.FillPath(miss ? holdMissBrush : holdBrush, path);
-                        }
+                        float bw = r * 1.25f;
+                        var body = new RectangleF(cx - bw / 2, yTail, bw, bodyBottom - yTail);
+                        using (var path = Rounded(body, bw / 2)) g.FillPath(miss ? holdMissBrush : holdBrush, path);
                     }
-
-                    if (hit) continue; // hit heads disappear like osu!
-                    g.FillEllipse(miss ? missBrush : noteBrush, cx - r, yHead - r, r * 2, r * 2);
                 }
-            }
-        }
 
-        private static float Y(int tick, double cur, double tps, float receptorY, float pxPerMs)
-        {
-            return receptorY - (float)((tick - cur) / tps * 1000.0) * pxPerMs;
+                if (hit) continue; // hit heads disappear like osu!
+                g.FillEllipse(miss ? missBrush : noteBrush, cx - r, yHead - r, r * 2, r * 2);
+            }
         }
 
         private void DrawReceptor(Graphics g, float cx, float y, float r)
         {
             bool held = session.JumpHeld;
-            Color flash = Color.Empty;
-            double since = SinceSeconds(session.LastJudgeAt);
-            if (session.LastJudge != Judgement.None && session.LastJudge != Judgement.Miss && since < 0.15)
-                flash = JudgeColor(session.LastJudge);
+            scratch.Color = held ? Color.FromArgb(70, 255, 255, 255) : Color.FromArgb(14, 14, 18);
+            g.FillEllipse(scratch, cx - r, y - r, r * 2, r * 2);
 
-            using (var fill = new SolidBrush(held ? Color.FromArgb(70, 255, 255, 255) : Color.FromArgb(14, 14, 18)))
-                g.FillEllipse(fill, cx - r, y - r, r * 2, r * 2);
-            if (flash != Color.Empty)
+            double since = session.Now - session.LastJudgeAt;
+            if (session.LastJudge != Judgement.None && session.LastJudge != Judgement.Miss && since < 0.15)
             {
                 int a = (int)(160 * (1 - since / 0.15));
-                using (var fb = new SolidBrush(Color.FromArgb(Math.Max(0, a), flash)))
-                    g.FillEllipse(fb, cx - r, y - r, r * 2, r * 2);
+                scratch.Color = Color.FromArgb(Math.Max(0, a), JudgeColor(session.LastJudge));
+                g.FillEllipse(scratch, cx - r, y - r, r * 2, r * 2);
             }
             using (var pen = new Pen(held ? Color.White : Color.FromArgb(225, 225, 235), held ? 4.5f : 3.5f))
                 g.DrawEllipse(pen, cx - r + 2, y - r + 2, r * 2 - 4, r * 2 - 4);
@@ -155,10 +162,10 @@ namespace Sync
         private void DrawJudgement(Graphics g, Rectangle lane, float cx, float receptorY)
         {
             if (session.LastJudge == Judgement.None || session.CuesHidden) return;
-            double t = SinceSeconds(session.LastJudgeAt);
+            double t = session.Now - session.LastJudgeAt;
             if (t > 0.6) return;
 
-            string text = session.LastJudge == Judgement.Perfect ? "PERFECT!" : session.LastJudge.ToString().ToUpperInvariant();
+            string text = JudgeText(session.LastJudge);
             float scale = t < 0.08 ? (float)(1.25 - t / 0.08 * 0.25) : 1f;
             int alpha = t < 0.4 ? 255 : (int)(255 * (1 - (t - 0.4) / 0.2));
             float y = lane.Top + (receptorY - lane.Top) * 0.42f;
@@ -168,8 +175,8 @@ namespace Sync
             g.ScaleTransform(scale, scale);
             SizeF sz = g.MeasureString(text, fontJudge);
             var rect = new RectangleF(-sz.Width / 2, -sz.Height / 2, sz.Width, sz.Height);
-            using (var shadow = new SolidBrush(Color.FromArgb(alpha / 2, 0, 0, 0)))
-                g.DrawString(text, fontJudge, shadow, rect.X + 2, rect.Y + 2);
+            scratch.Color = Color.FromArgb(alpha / 2, 0, 0, 0);
+            g.DrawString(text, fontJudge, scratch, rect.X + 2, rect.Y + 2);
             if (session.LastJudge == Judgement.Perfect)
             {
                 using (var grad = new LinearGradientBrush(rect, Color.FromArgb(alpha, 255, 250, 140), Color.FromArgb(alpha, 255, 180, 30), LinearGradientMode.Vertical))
@@ -177,19 +184,30 @@ namespace Sync
             }
             else
             {
-                using (var b = new SolidBrush(Color.FromArgb(alpha, JudgeColor(session.LastJudge))))
-                    g.DrawString(text, fontJudge, b, rect.X, rect.Y);
+                scratch.Color = Color.FromArgb(alpha, JudgeColor(session.LastJudge));
+                g.DrawString(text, fontJudge, scratch, rect.X, rect.Y);
             }
             g.Restore(state);
 
             if (settings.ShowEarlyLate && session.LastJudge != Judgement.Miss && session.LastJudge != Judgement.Perfect)
             {
-                string el = (session.LastDeltaMs < 0 ? "EARLY " : "LATE ") + Math.Abs(session.LastDeltaMs).ToString("0") + "ms";
-                using (var b = new SolidBrush(Color.FromArgb(alpha, session.LastDeltaMs < 0 ? Color.FromArgb(120, 190, 255) : Color.FromArgb(255, 150, 110))))
-                {
-                    SizeF s2 = g.MeasureString(el, fontSmallBold);
-                    g.DrawString(el, fontSmallBold, b, cx - s2.Width / 2, y + sz.Height / 2);
-                }
+                int key = (int)Math.Round(session.LastDeltaMs);
+                if (key != elKey) { elKey = key; elText = (key < 0 ? "EARLY " : "LATE ") + Math.Abs(key) + "ms"; }
+                scratch.Color = Color.FromArgb(alpha, key < 0 ? Color.FromArgb(120, 190, 255) : Color.FromArgb(255, 150, 110));
+                SizeF s2 = g.MeasureString(elText, fontSmallBold);
+                g.DrawString(elText, fontSmallBold, scratch, cx - s2.Width / 2, y + sz.Height / 2);
+            }
+        }
+
+        private static string JudgeText(Judgement j)
+        {
+            switch (j)
+            {
+                case Judgement.Perfect: return "PERFECT!";
+                case Judgement.Great: return "GREAT";
+                case Judgement.Good: return "GOOD";
+                case Judgement.Meh: return "MEH";
+                default: return "MISS";
             }
         }
 
@@ -200,46 +218,44 @@ namespace Sync
 
             if (session.Combo > 1)
             {
-                string combo = session.Combo + "x";
-                using (var b = new SolidBrush(Color.FromArgb(200, 255, 255, 255)))
-                    g.DrawString(combo, fontCombo, b, 8, lane.Top + 6);
+                if (session.Combo != comboKey) { comboKey = session.Combo; comboText = comboKey + "x"; }
+                scratch.Color = Color.FromArgb(200, 255, 255, 255);
+                g.DrawString(comboText, fontCombo, scratch, 8, lane.Top + 6);
             }
 
-            Note next = null;
-            int remaining = 0;
-            foreach (var n in chart.Notes)
-            {
-                if (n.Tick > cur) { if (next == null) next = n; remaining++; }
-            }
-            string text;
-            if (next == null) text = "no clicks left";
+            int next = chart.UpperBound(cur);          // binary search, no scan
+            int remaining = chart.Notes.Count - next;
+            long key;
+            if (remaining == 0) key = -2;
             else
             {
-                double ms = (next.Tick - cur) / tps * 1000.0;
-                text = "next " + (ms / 1000.0).ToString("0.00") + "s  ·  " + remaining + " left";
+                int centis = (int)Math.Floor((chart.Notes[next].Tick - cur) / tps * 100.0);
+                key = ((long)remaining << 32) | (uint)centis;
             }
-            using (var b = new SolidBrush(Muted))
+            if (key != countdownKey)
             {
-                SizeF s = g.MeasureString(text, fontSmall);
-                g.DrawString(text, fontSmall, b, cx - s.Width / 2, receptorY + r + 1);
+                countdownKey = key;
+                countdownText = remaining == 0 ? "no clicks left"
+                    : "next " + ((key & 0xffffffff) / 100.0).ToString("0.00") + "s  ·  " + remaining + " left";
             }
+            SizeF s = g.MeasureString(countdownText, fontSmall);
+            g.DrawString(countdownText, fontSmall, mutedBrush, cx - s.Width / 2, receptorY + r + 1);
         }
 
         private void DrawMessage(Graphics g, Rectangle lane)
         {
             string msg = null;
-            var snap = session.Snap;
             if (session.Demo) msg = null;
-            else if (!snap.Connected) msg = "Waiting for Geometry Dash…\n\nInstall the SYNC Bridge mod in Geode, then open a level.\n\nSettings ⚙ > Demo to try the lane.";
-            else if (!snap.InLevel) msg = "Connected to Geometry Dash.\n\nOpen a level to start.";
+            else if (session.Status == LinkStatus.IncompatibleVersion) msg = "SYNC Bridge version doesn't match this app.\n\nUpdate both to the same release.";
+            else if (!session.Connected) msg = "Waiting for Geometry Dash…\n\nInstall the SYNC Bridge mod in Geode, then open a level.\n\nSettings ⚙ > Demo to try the lane.";
+            else if (!session.InLevel) msg = "Connected to Geometry Dash.\n\nOpen a level to start.";
             else if (session.CuesHidden) msg = "Cues are hidden outside practice mode.\n\n(Settings > Only show in practice)";
-            else if (session.Chart == null) msg = "No chart for this level yet.\n\nFinish it once (practice mode works) and your clicks become the chart, or drop a .gdr macro here.";
+            else if (session.Chart == null) msg = "No replay for this level yet.\n\nSettings ⚙ > Record, then play it in practice mode, or drop a .gdr macro here.";
             if (msg == null) return;
 
             var rect = new RectangleF(lane.Left + 14, lane.Top + 40, lane.Width - 28, lane.Height - 80);
-            using (var b = new SolidBrush(Color.FromArgb(200, 200, 215)))
-            using (var sf = new StringFormat { Alignment = StringAlignment.Center })
-                g.DrawString(msg, fontMsg, b, rect, sf);
+            scratch.Color = Color.FromArgb(200, 200, 215);
+            g.DrawString(msg, fontMsg, scratch, rect, centered);
         }
 
         private void DrawProgress(Graphics g, Rectangle lane, double cur)
@@ -248,70 +264,97 @@ namespace Sync
             if (chart == null || chart.LastTick <= 0 || session.CuesHidden) return;
             float p = (float)Math.Max(0, Math.Min(1, cur / chart.LastTick));
             float x = lane.Right - 7, top = lane.Top + 8, bottom = lane.Bottom - 8;
-            using (var bg = new SolidBrush(Color.FromArgb(40, 255, 255, 255))) g.FillRectangle(bg, x, top, 3, bottom - top);
-            using (var fg = new SolidBrush(Color.FromArgb(200, 170, 230, 240)))
-                g.FillRectangle(fg, x, bottom - (bottom - top) * p, 3, (bottom - top) * p);
+            scratch.Color = Color.FromArgb(40, 255, 255, 255);
+            g.FillRectangle(scratch, x, top, 3, bottom - top);
+            scratch.Color = Color.FromArgb(200, 170, 230, 240);
+            g.FillRectangle(scratch, x, bottom - (bottom - top) * p, 3, (bottom - top) * p);
         }
 
         private void DrawTopBar(Graphics g, int w)
         {
-            using (var b = new SolidBrush(BarBg)) g.FillRectangle(b, 0, 0, w, TopBar);
+            g.FillRectangle(barBrush, 0, 0, w, TopBar);
             CloseRect = new Rectangle(w - 28, 0, 28, TopBar);
             GearRect = new Rectangle(w - 54, 0, 26, TopBar);
-            using (var b = new SolidBrush(Muted))
-            {
-                g.DrawString("✕", fontIcon, b, CloseRect.X + 6, 6);
-                g.DrawString("⚙", fontIcon, b, GearRect.X + 4, 5);
-            }
+            g.DrawString("✕", fontIcon, mutedBrush, CloseRect.X + 6, 6);
+            g.DrawString("⚙", fontIcon, mutedBrush, GearRect.X + 4, 5);
 
-            double acc; int judged; int[] counts;
-            session.GetStats(out acc, out judged, out counts);
-            string accText = acc.ToString("0.00") + "%";
+            int key = (int)Math.Round(session.Accuracy * 100);
+            if (key != accKey) { accKey = key; accText = (key / 100.0).ToString("0.00") + "%"; }
             SizeF accSize = g.MeasureString(accText, fontAcc);
             float accX = GearRect.X - accSize.Width - 2;
-            using (var b = new SolidBrush(Color.White)) g.DrawString(accText, fontAcc, b, accX, 5);
+            g.DrawString(accText, fontAcc, whiteBrush, accX, 5);
 
-            string title = session.Title;
-            if (string.IsNullOrEmpty(title)) title = "SYNC";
-            var titleRect = new RectangleF(6, 8, Math.Max(10, accX - 10), 16);
-            using (var b = new SolidBrush(Accent))
-            using (var sf = new StringFormat { Trimming = StringTrimming.EllipsisCharacter, FormatFlags = StringFormatFlags.NoWrap })
-                g.DrawString(title, fontSmallBold, b, titleRect, sf);
+            float left = 6;
+            if (session.Recorder.State == RecorderState.Recording || session.Recorder.State == RecorderState.Armed)
+            {
+                bool rec = session.Recorder.State == RecorderState.Recording;
+                bool blink = rec && ((int)(session.Now * 2) & 1) == 0;
+                scratch.Color = rec ? (blink ? Color.FromArgb(255, 70, 70) : Color.FromArgb(160, 40, 40)) : Color.FromArgb(240, 200, 90);
+                g.FillEllipse(scratch, left, 10, 10, 10);
+                left += 14;
+            }
+            string title = string.IsNullOrEmpty(session.Title) ? "SYNC" : session.Title;
+            var titleRect = new RectangleF(left, 8, Math.Max(10, accX - left - 4), 16);
+            g.DrawString(title, fontSmallBold, accentBrush, titleRect, ellipsis);
         }
 
         private void DrawStatus(Graphics g, int w, int h)
         {
             int y = h - StatusBar;
-            using (var b = new SolidBrush(BarBg)) g.FillRectangle(b, 0, y, w, StatusBar);
-            var snap = session.Snap;
+            g.FillRectangle(barBrush, 0, y, w, StatusBar);
+
+            int state;
             Color dot;
-            string text;
-            if (session.Demo) { dot = Accent; text = "demo"; }
-            else if (!snap.Connected) { dot = Color.FromArgb(255, 110, 110); text = "not connected"; }
-            else if (!snap.InLevel) { dot = Color.FromArgb(240, 200, 90); text = "in menus"; }
-            else
+            if (session.Demo) { state = 1; dot = Accent; }
+            else if (session.Status == LinkStatus.IncompatibleVersion) { state = 2; dot = Color.FromArgb(255, 110, 110); }
+            else if (!session.Connected) { state = 3; dot = Color.FromArgb(255, 110, 110); }
+            else if (!session.InLevel) { state = 4; dot = Color.FromArgb(240, 200, 90); }
+            else if (session.GameIdle) { state = 5; dot = Color.FromArgb(240, 200, 90); }
+            else { state = 6; dot = Color.FromArgb(90, 220, 140); }
+
+            var rec = session.Recorder;
+            int key = state | (session.Practice ? 1 << 4 : 0) | (session.Paused ? 1 << 5 : 0) | (session.Dead ? 1 << 6 : 0)
+                      | ((int)rec.State << 7) | (settings.HideFromCapture ? 0 : 1 << 9) | (Math.Min(rec.Count, 99999) << 10);
+            if (key != statusKey)
             {
-                dot = Color.FromArgb(90, 220, 140);
-                text = (snap.Practice ? "practice" : "normal") + (snap.Paused ? " · paused" : "") + (snap.Dead ? " · dead" : "");
+                statusKey = key;
+                string s;
+                switch (state)
+                {
+                    case 1: s = "demo"; break;
+                    case 2: s = "bridge version mismatch"; break;
+                    case 3: s = "game not running"; break;
+                    case 4: s = "in menus"; break;
+                    case 5: s = "game idle (paused/minimized)"; break;
+                    default:
+                        s = (session.Practice ? "practice" : "normal") + (session.Paused ? " · paused" : "") + (session.Dead ? " · dead" : "");
+                        break;
+                }
+                if (rec.State == RecorderState.Recording) s = "REC " + rec.Count + " · " + s;
+                else if (rec.State == RecorderState.Armed) s = "armed · " + s;
+                if (!settings.HideFromCapture) s += " · VISIBLE";
+                statusText = s;
             }
-            if (!settings.HideFromCapture) text += " · VISIBLE";
-            using (var b = new SolidBrush(dot)) g.FillEllipse(b, 7, y + 7, 8, 8);
-            using (var b = new SolidBrush(Muted)) g.DrawString(text, fontSmall, b, 19, y + 3);
+            scratch.Color = dot;
+            g.FillEllipse(scratch, 7, y + 7, 8, 8);
+            g.DrawString(statusText, fontSmall, mutedBrush, 19, y + 3);
         }
 
         private void DrawToast(Graphics g, Rectangle lane)
         {
             if (session.Toast == null) return;
-            double t = SinceSeconds(session.ToastAt);
-            if (t > 4) { session.Toast = null; return; }
-            int alpha = t < 3.5 ? 235 : (int)(235 * (1 - (t - 3.5) / 0.5));
-            var rect = new RectangleF(lane.Left + 8, lane.Bottom - 74, lane.Width - 16, 54);
+            double t = session.Now - session.ToastAt;
+            double life = session.ToastSeconds;
+            if (t > life) { session.Toast = null; return; }
+            int alpha = t < life - 0.5 ? 235 : (int)(235 * (1 - (t - (life - 0.5)) / 0.5));
+            var rect = new RectangleF(lane.Left + 8, lane.Bottom - 90, lane.Width - 16, 70);
             using (var path = Rounded(rect, 8))
-            using (var b = new SolidBrush(Color.FromArgb(alpha, 34, 34, 46)))
-                g.FillPath(b, path);
-            using (var b = new SolidBrush(Color.FromArgb(alpha, 230, 230, 240)))
-            using (var sf = new StringFormat { Alignment = StringAlignment.Center, LineAlignment = StringAlignment.Center })
-                g.DrawString(session.Toast, fontSmall, b, rect, sf);
+            {
+                scratch.Color = Color.FromArgb(alpha, 34, 34, 46);
+                g.FillPath(scratch, path);
+            }
+            scratch.Color = Color.FromArgb(alpha, 230, 230, 240);
+            g.DrawString(session.Toast, fontSmall, scratch, rect, centeredBoth);
         }
 
         public static Color JudgeColor(Judgement j)
@@ -324,11 +367,6 @@ namespace Sync
                 case Judgement.Meh: return Color.FromArgb(175, 175, 185);
                 default: return Color.FromArgb(255, 80, 80);
             }
-        }
-
-        private static double SinceSeconds(long stamp)
-        {
-            return (Stopwatch.GetTimestamp() - stamp) / (double)Stopwatch.Frequency;
         }
 
         private static GraphicsPath Rounded(RectangleF r, float radius)
@@ -350,6 +388,10 @@ namespace Sync
             {
                 fontSmall.Dispose(); fontSmallBold.Dispose(); fontAcc.Dispose(); fontJudge.Dispose();
                 fontCombo.Dispose(); fontIcon.Dispose(); fontMsg.Dispose();
+                laneBrush.Dispose(); barBrush.Dispose(); noteBrush.Dispose(); missBrush.Dispose();
+                holdBrush.Dispose(); holdMissBrush.Dispose(); mutedBrush.Dispose(); whiteBrush.Dispose();
+                accentBrush.Dispose(); scratch.Dispose(); borderPen.Dispose(); gripPen.Dispose();
+                centered.Dispose(); centeredBoth.Dispose(); ellipsis.Dispose();
             }
             base.Dispose(disposing);
         }
