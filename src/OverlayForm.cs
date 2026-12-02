@@ -43,7 +43,8 @@ namespace Sync
             ForeColor = Color.White;
             Font = new Font("Segoe UI", 9f);
             TopMost = settings.AlwaysOnTop;
-            ShowInTaskbar = true;
+            ShowInTaskbar = false;   // tool window: not on the taskbar or in Alt+Tab
+            try { Icon = System.Drawing.Icon.ExtractAssociatedIcon(Application.ExecutablePath); } catch (Exception) { }
             KeyPreview = true;
             AllowDrop = true;
             MinimumSize = new Size(140, 280);
@@ -88,12 +89,39 @@ namespace Sync
 
         // ---------------- Render loop ----------------
 
+        // WS_EX_TOOLWINDOW keeps the overlay off the taskbar and out of Alt+Tab.
+        protected override CreateParams CreateParams
+        {
+            get
+            {
+                var cp = base.CreateParams;
+                cp.ExStyle |= Native.WS_EX_TOOLWINDOW;
+                cp.ExStyle &= ~Native.WS_EX_APPWINDOW;
+                return cp;
+            }
+        }
+
+        // Fullscreen games (and other topmost windows) can push themselves above us,
+        // so re-assert HWND_TOPMOST a few times a second without stealing focus.
+        private long nextTopmost;
+
+        private void KeepOnTop()
+        {
+            if (!settings.AlwaysOnTop || !Visible || !IsHandleCreated) return;
+            long now = Stopwatch.GetTimestamp();
+            if (now < nextTopmost) return;
+            nextTopmost = now + Stopwatch.Frequency / 4;
+            Native.SetWindowPos(Handle, Native.HWND_TOPMOST, 0, 0, 0, 0,
+                Native.SWP_NOMOVE | Native.SWP_NOSIZE | Native.SWP_NOACTIVATE | Native.SWP_NOOWNERZORDER);
+        }
+
         private void OnIdle(object sender, EventArgs e)
         {
             Native.MSG msg;
             while (!IsDisposed && !Native.PeekMessage(out msg, IntPtr.Zero, 0, 0, 0))
             {
                 session.Update();
+                KeepOnTop();
                 if (recordButton != null && session.Recorder.State != shownRecState)
                 {
                     shownRecState = session.Recorder.State;

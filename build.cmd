@@ -18,7 +18,8 @@ if exist "%GEODE%" (
 ) else (
   echo WARNING: %GEODE% not found; SYNC.exe will not be able to install the bridge mod.
 )
-"%CSC%" /nologo /target:winexe /optimize+ /platform:anycpu /win32manifest:"%~dp0src\app.manifest" /out:"%~dp0build\SYNC.exe" ^
+"%CSC%" /nologo /target:winexe /optimize+ /platform:anycpu /win32manifest:"%~dp0src\app.manifest" /win32icon:"%~dp0assets\sync.ico" /out:"%~dp0build\SYNC.exe" ^
   /r:System.Windows.Forms.dll /r:System.Drawing.dll /r:System.Web.Extensions.dll /r:System.Core.dll %RES% "%~dp0src\*.cs"
 if errorlevel 1 exit /b 1
-echo Built build\SYNC.exe
+copy /y "%~dp0build\SYNC.exe" "%~dp0SYNC.exe" >nul
+echo Built SYNC.exe (in the project folder and build\)
