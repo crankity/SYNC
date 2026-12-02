@@ -581,6 +581,45 @@ internal static class Program
             Directory.Delete(dir, true);
         });
 
+        // ---------- launch-time bridge install ----------
+        Test("bridge install: installs, no-ops when current, updates when different", () =>
+        {
+            string gd = Path.Combine(Path.GetTempPath(), "sync-fakegd-" + Guid.NewGuid().ToString("N"));
+            Directory.CreateDirectory(Path.Combine(gd, "geode"));
+            File.WriteAllText(Path.Combine(gd, "GeometryDash.exe"), "x");
+            try
+            {
+                byte[] mod = BridgeInstaller.EmbeddedMod();
+                Check.True(mod != null && mod.Length > 1000, "mod embedded in SYNC.exe");
+                Check.Equal(InstallResult.Installed, BridgeInstaller.EnsureInstalled(gd, mod), "first launch installs");
+                string target = BridgeInstaller.ModPath(gd);
+                Check.True(File.Exists(target), "mod copied to geode\\mods");
+                Check.Equal(mod.Length, (int)new FileInfo(target).Length, "same size");
+                Check.Equal(0, Directory.GetFiles(Path.GetDirectoryName(target), "*.tmp").Length, "no temp file left");
+                Check.Equal(InstallResult.AlreadyInstalled, BridgeInstaller.EnsureInstalled(gd, mod), "second launch does nothing");
+                File.WriteAllBytes(target, new byte[] { 1, 2, 3 });
+                Check.Equal(InstallResult.Updated, BridgeInstaller.EnsureInstalled(gd, mod), "older copy gets replaced");
+                Check.Equal(InstallResult.AlreadyInstalled, BridgeInstaller.EnsureInstalled(gd, mod), "current after update");
+            }
+            finally { Directory.Delete(gd, true); }
+        });
+
+        Test("bridge install: reports missing game and missing Geode without writing", () =>
+        {
+            string gd = Path.Combine(Path.GetTempPath(), "sync-fakegd-" + Guid.NewGuid().ToString("N"));
+            Directory.CreateDirectory(gd);
+            try
+            {
+                var mod = new byte[] { 1 };
+                Check.Equal(InstallResult.GameNotFound, BridgeInstaller.EnsureInstalled(gd, mod), "no GeometryDash.exe");
+                Check.Equal(InstallResult.GameNotFound, BridgeInstaller.EnsureInstalled(null, mod), "no folder at all");
+                File.WriteAllText(Path.Combine(gd, "GeometryDash.exe"), "x");
+                Check.Equal(InstallResult.GeodeMissing, BridgeInstaller.EnsureInstalled(gd, mod), "no Geode");
+                Check.True(!Directory.Exists(Path.Combine(gd, "geode")), "nothing created without Geode");
+            }
+            finally { Directory.Delete(gd, true); }
+        });
+
         Console.WriteLine();
         Console.WriteLine(passed + " passed, " + failed + " failed");
         return failed == 0 ? 0 : 1;

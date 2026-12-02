@@ -32,7 +32,7 @@ namespace Sync
         private Size resizeStartSize;
         private bool demoKeyHeld;
 
-        public OverlayForm(Settings settings, bool startDemo)
+        public OverlayForm(Settings settings, bool startDemo, string startupMessage)
         {
             this.settings = settings;
             session = new Session(settings);
@@ -75,6 +75,7 @@ namespace Sync
             KeyUp += OnKeyUpDemo;
 
             if (startDemo) session.StartDemo();
+            if (startupMessage != null) session.ShowToast(startupMessage, 8);
             Application.Idle += OnIdle;
         }
 

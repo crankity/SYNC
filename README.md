@@ -57,9 +57,14 @@ Cues appear only for the newest replay whose level ID **and** name match the lev
 
 ## Install
 
-1. Build or download `SYNC.exe` (see below). It's a single file with nothing to install. It needs Windows 10 2004+ or Windows 11.
-2. Install the **SYNC Bridge** mod by running `GeodePluginInstall.exe`. It finds Geometry Dash through Steam, checks that Geode is installed, and copies the bundled mod into `geode\mods`. You can browse to the folder if it isn't found, and it can also uninstall the mod. To install by hand, put the `.geode` file from the *Build SYNC Bridge* Actions artifact into `geode\mods`.
-3. Run GD **windowed or borderless**, start `SYNC.exe`, and open a level.
+SYNC is a single file, `SYNC.exe`, and needs Windows 10 2004+ or Windows 11. Install [Geode](https://geode-sdk.org) first, then:
+
+1. Run `SYNC.exe`. Each time it starts, it finds Geometry Dash through Steam and checks the **SYNC Bridge** Geode mod built into the exe:
+   - If the mod is missing or out of date, SYNC installs it into `geode\mods`, then opens the lane. If Windows denies access, it offers to retry with administrator rights.
+   - If the mod is already current, SYNC just opens the lane.
+2. Start Geometry Dash **windowed or borderless**, or restart it if it was already open, and open a level.
+
+Pass `--no-install` to skip the check.
 
 ## Controls
 
@@ -79,12 +84,11 @@ build.cmd
 
 This builds `build\SYNC.exe` with the C# compiler that ships with .NET Framework 4.x. The bridge mod is built by GitHub Actions (`.github/workflows/bridge.yml`) using the Geode SDK. The C++ struct sizes and offsets are checked at compile time.
 
+To embed the bridge mod, download it first. `build.cmd` picks it up from `build\bridge\`:
+
 ```
 gh run download -R crankity/SYNC -n sync-bridge -D build\bridge
-build-dist.cmd
 ```
-
-This creates `dist\SYNC\` containing `SYNC.exe` and `GeodePluginInstall.exe`, with the downloaded `.geode` embedded in the installer.
 
 ```
 tests\run-tests.cmd
