@@ -169,6 +169,18 @@ internal static class Program
 {
     private static int passed, failed;
 
+    // Minimal PE image: "MZ", e_lfanew at 0x3C -> "PE\0\0", machine, sections, TimeDateStamp.
+    private static void WriteFakeExe(string path, uint timestamp)
+    {
+        var b = new byte[0x60];
+        b[0] = (byte)'M'; b[1] = (byte)'Z';
+        BitConverter.GetBytes(0x40).CopyTo(b, 0x3C);
+        b[0x40] = (byte)'P'; b[0x41] = (byte)'E';
+        BitConverter.GetBytes((ushort)0x8664).CopyTo(b, 0x44);
+        BitConverter.GetBytes(timestamp).CopyTo(b, 0x48);
+        File.WriteAllBytes(path, b);
+    }
+
     private static void Test(string name, Action body)
     {
         try { body(); passed++; Console.WriteLine("PASS  " + name); }
@@ -589,8 +601,8 @@ internal static class Program
             File.WriteAllText(Path.Combine(gd, "GeometryDash.exe"), "x");
             try
             {
-                byte[] mod = BridgeInstaller.EmbeddedMod();
-                Check.True(mod != null && mod.Length > 1000, "mod embedded in SYNC.exe");
+                byte[] mod = BridgeInstaller.EmbeddedMod("2.2081");
+                Check.True(mod != null && mod.Length > 1000, "2.2081 mod embedded in SYNC.exe");
                 Check.Equal(InstallResult.Installed, BridgeInstaller.EnsureInstalled(gd, mod), "first launch installs");
                 string target = BridgeInstaller.ModPath(gd);
                 Check.True(File.Exists(target), "mod copied to geode\\mods");
@@ -618,6 +630,38 @@ internal static class Program
                 Check.True(!Directory.Exists(Path.Combine(gd, "geode")), "nothing created without Geode");
             }
             finally { Directory.Delete(gd, true); }
+        });
+
+        Test("GD version detection: PE timestamp table, Geode log fallback, unknown", () =>
+        {
+            string gd = Path.Combine(Path.GetTempPath(), "sync-fakegd-" + Guid.NewGuid().ToString("N"));
+            Directory.CreateDirectory(gd);
+            string exe = Path.Combine(gd, "GeometryDash.exe");
+            try
+            {
+                WriteFakeExe(exe, 1768959392);
+                Check.Equal("2.2081", BridgeInstaller.DetectGameVersion(gd), "2.2081 timestamp");
+                WriteFakeExe(exe, 1792203143);
+                Check.Equal("2.2091", BridgeInstaller.DetectGameVersion(gd), "2.2091 timestamp");
+
+                WriteFakeExe(exe, 12345);
+                Check.True(BridgeInstaller.DetectGameVersion(gd) == null, "unknown timestamp, no log");
+                Directory.CreateDirectory(Path.Combine(gd, "geode", "logs"));
+                File.WriteAllText(Path.Combine(gd, "geode", "logs", "Geode 2026-12-01.log"),
+                    "19:08:18 INFO  [Main] [Geode]: Running Geode v5.11.2 in Geometry Dash v2.2081 on Windows\n");
+                Check.Equal("2.2081", BridgeInstaller.DetectGameVersion(gd), "falls back to Geode's log");
+            }
+            finally { Directory.Delete(gd, true); }
+        });
+
+        Test("SYNC.exe carries a bridge build for each supported GD version", () =>
+        {
+            var versions = BridgeInstaller.SupportedVersions();
+            Check.True(versions.Contains("2.2081") && versions.Contains("2.2091"), "embedded: " + string.Join(", ", versions));
+            byte[] a = BridgeInstaller.EmbeddedMod("2.2081"), b = BridgeInstaller.EmbeddedMod("2.2091");
+            Check.True(a != null && b != null, "both load");
+            Check.True(a.Length != b.Length || !System.Linq.Enumerable.SequenceEqual(a, b), "variants are different builds");
+            Check.True(BridgeInstaller.EmbeddedMod("2.1") == null, "no build for unsupported versions");
         });
 
         Console.WriteLine();

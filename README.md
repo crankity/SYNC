@@ -59,7 +59,7 @@ Cues appear only for the newest replay whose level ID **and** name match the lev
 
 SYNC is a single file, `SYNC.exe`, and needs Windows 10 2004+ or Windows 11. Install [Geode](https://geode-sdk.org) first, then:
 
-1. Run `SYNC.exe`. Each time it starts, it finds Geometry Dash through Steam and checks the **SYNC Bridge** Geode mod built into the exe:
+1. Run `SYNC.exe`. Each time it starts, it finds Geometry Dash through Steam and detects your GD version. It reads `GeometryDash.exe`'s build timestamp using the same table Geode uses, and falls back to Geode's log. It carries a **SYNC Bridge** build for each supported version (**GD 2.2081** with Geode 5.11.2, and **GD 2.2091** with Geode 6.1.0) and picks the matching one:
    - If the mod is missing or out of date, SYNC installs it into `geode\mods`, then opens the lane. If Windows denies access, it offers to retry with administrator rights.
    - If the mod is already current, SYNC just opens the lane.
 2. Start Geometry Dash **windowed or borderless**, or restart it if it was already open, and open a level.
