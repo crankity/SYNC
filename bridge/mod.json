@@ -5,7 +5,7 @@
 	},
 	"id": "crankity.sync-bridge",
 	"name": "SYNC Bridge",
-	"version": "v2.0.0",
+	"version": "v2.1.0",
 	"developer": "crankity",
 	"description": "Shares level timing with the SYNC overlay. Read-only: never presses buttons or changes gameplay."
 }

@@ -31,7 +31,7 @@ namespace {
 
 constexpr uint32_t kMagic = 0x31474343;   // "CCG1"
 constexpr uint32_t kProtocolVersion = 1;
-constexpr uint32_t kBuildId = 0x00020000; // bridge v2.0.0
+constexpr uint32_t kBuildId = 0x00020100; // bridge v2.1.0
 constexpr uint32_t kSlotCount = 4096;
 constexpr double kTps = 240.0;
 constexpr float kReportInterval = 1.0f / 60.0f;
@@ -210,8 +210,22 @@ $on_mod(Loaded) {
 }
 
 class $modify(SyncPlayLayer, PlayLayer) {
+    // PlayLayer::init lost its useReplay parameter in GD 2.209.
+#if GEODE_COMP_GD_VERSION >= 22090
     bool init(GJGameLevel* level, bool dontCreateObjects) {
         if (!PlayLayer::init(level, dontCreateObjects)) return false;
+        onLevelInit(level);
+        return true;
+    }
+#else
+    bool init(GJGameLevel* level, bool useReplay, bool dontCreateObjects) {
+        if (!PlayLayer::init(level, useReplay, dontCreateObjects)) return false;
+        onLevelInit(level);
+        return true;
+    }
+#endif
+
+    void onLevelInit(GJGameLevel* level) {
 
         g_activeLayer = this;
         g_levelId = level ? level->m_levelID.value() : 0;
@@ -223,7 +237,6 @@ class $modify(SyncPlayLayer, PlayLayer) {
         publish(EvLevelInit, frameOf(this), flagsFor(this));
         // Periodic telemetry at ~60 Hz instead of work on every rendered frame.
         this->schedule(schedule_selector(SyncPlayLayer::syncReportState), kReportInterval);
-        return true;
     }
 
     void syncReportState(float) {
