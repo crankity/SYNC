@@ -11,7 +11,14 @@
 using System;
 using System.Drawing;
 using System.Runtime.InteropServices;
+using System.Reflection;
 using System.Windows.Forms;
+
+[assembly: AssemblyTitle("SYNC")]
+[assembly: AssemblyProduct("SYNC")]
+[assembly: AssemblyDescription("Screen-proof overlay window hidden from screen capture")]
+[assembly: AssemblyVersion("1.0.0.0")]
+[assembly: AssemblyFileVersion("1.0.0.0")]
 
 namespace Sync
 {

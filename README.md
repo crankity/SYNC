@@ -5,6 +5,10 @@ A single-lane timing guide for Geometry Dash with falling-circle cues, practice-
 
 `src/ScreenProof.cs` is a small always-on-top window that does not show up in screen captures. It uses the Windows `SetWindowDisplayAffinity(WDA_EXCLUDEFROMCAPTURE)` API, so OBS, Discord screen share, TikTok LIVE Studio, Game Bar, Snipping Tool, PrintScreen and other compositor-based capture tools show whatever is behind it instead of the window.
 
+### Download
+
+Get `SYNC.exe` from the [Releases page](https://github.com/crankity/SYNC/releases) and double-click it. It's a single 11 KB file with nothing to install. It runs on Windows 10 (2004+) and Windows 11, which already include the .NET Framework 4.x it needs.
+
 ### Build and run
 
 ```
