@@ -19,9 +19,11 @@ jobs:
           - gd: "2.2081"
             geode: "5.11.2"
             bindings-ref: "1605f500d053f8de122bf5c7dc6d17c24866e02e" # bindings used by Geode v5.11.2
+            cli: "v3.9.0"   # CLI 4.x is for Geode 6
           - gd: "2.2091"
             geode: "6.1.0"
             bindings-ref: ""
+            cli: "latest"
     name: GD ${{ matrix.variant.gd }}
     runs-on: windows-latest
     steps:
@@ -43,6 +45,7 @@ jobs:
         with:
           path: bridge
           sdk: given
+          cli: ${{ matrix.variant.cli }}
           bindings-ref: ${{ matrix.variant.bindings-ref }}
 
       - name: Name the output for this GD version
