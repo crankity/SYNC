@@ -14,7 +14,7 @@ namespace Sync
         public bool HideFromCapture = true;
         public bool AlwaysOnTop = true;
         public int OpacityPercent = 100;
-        public int ScrollMs = 700;          // how far ahead notes appear
+        public int ScrollMs = 350;          // how far ahead notes appear
         public int VisualOffsetMs = 0;      // + moves notes later on screen
         public bool ShowEarlyLate = true;
         public bool PracticeOnly = false;
@@ -44,8 +44,10 @@ namespace Sync
                 s.HideFromCapture = B(d, "hideFromCapture", s.HideFromCapture);
                 s.AlwaysOnTop = B(d, "alwaysOnTop", s.AlwaysOnTop);
                 s.OpacityPercent = Clamp(I(d, "opacity", s.OpacityPercent), 20, 100);
-                s.ScrollMs = Clamp(I(d, "scrollMs", s.ScrollMs), 250, 2000);
-                s.VisualOffsetMs = Clamp(I(d, "visualOffsetMs", s.VisualOffsetMs), -200, 200);
+                // Before timing v2 these ran at twice the labelled speed; halve them so the lane looks the same.
+                int div = I(d, "timingVersion", 1) < 2 ? 2 : 1;
+                s.ScrollMs = Clamp(I(d, "scrollMs", s.ScrollMs * div) / div, 125, 2000);
+                s.VisualOffsetMs = Clamp(I(d, "visualOffsetMs", s.VisualOffsetMs) / div, -200, 200);
                 s.ShowEarlyLate = B(d, "showEarlyLate", s.ShowEarlyLate);
                 s.PracticeOnly = B(d, "practiceOnly", s.PracticeOnly);
                 string shape;
@@ -71,6 +73,7 @@ namespace Sync
                     "hideFromCapture=" + HideFromCapture,
                     "alwaysOnTop=" + AlwaysOnTop,
                     "opacity=" + OpacityPercent,
+                    "timingVersion=2",
                     "scrollMs=" + ScrollMs,
                     "visualOffsetMs=" + VisualOffsetMs,
                     "showEarlyLate=" + ShowEarlyLate,

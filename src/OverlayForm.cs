@@ -259,7 +259,7 @@ namespace Sync
             };
             flow.Controls.Add(shape);
 
-            AddSlider(flow, "Scroll time", 250, 2000, settings.ScrollMs, "ms", delegate(int v) { settings.ScrollMs = v; });
+            AddSlider(flow, "Scroll time", 125, 2000, settings.ScrollMs, "ms", delegate(int v) { settings.ScrollMs = v; });
             AddSlider(flow, "Visual offset", -200, 200, settings.VisualOffsetMs, "ms", delegate(int v) { settings.VisualOffsetMs = v; });
             AddSlider(flow, "Opacity", 20, 100, settings.OpacityPercent, "%", delegate(int v) { settings.OpacityPercent = v; Opacity = v / 100.0; });
 

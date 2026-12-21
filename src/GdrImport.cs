@@ -44,7 +44,6 @@ namespace Sync
 
                 var inputs = Get(map, "inputs") as IList;
                 if (inputs == null) { error = "Replay has no inputs list"; return null; }
-                double scale = 240.0 / m.Framerate;
                 foreach (object o in inputs)
                 {
                     var inp = o as IDictionary;
@@ -54,9 +53,10 @@ namespace Sync
                     if (btn != 1 || p2) continue;
                     double frame = Num(Get(inp, "frame"), -1);
                     if (frame < 0) continue;
-                    m.Inputs.Add(new InputEv((int)Math.Round(frame * scale), Bool(Get(inp, "down"))));
+                    m.Inputs.Add(new InputEv((int)Math.Round(frame), Bool(Get(inp, "down"))));
                 }
                 if (m.Inputs.Count == 0) { error = "Replay has no player-1 jump inputs"; return null; }
+                m.Inputs = FrameRate.ToNative(m.Inputs, m.Framerate);
                 return m;
             }
             catch (Exception ex)

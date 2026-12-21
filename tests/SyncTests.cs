@@ -41,7 +41,7 @@ internal sealed class FakeBridge : IDisposable
         View.WriteArray(4, zero, 0, zero.Length);
         View.Write(Protocol.HVersion, Protocol.Version);
         View.Write(Protocol.HPid, pid);
-        View.Write(Protocol.HBuild, 0x00020000u);
+        View.Write(Protocol.HBuild, 0x00020200u);
         Seq = 0;
         Thread.MemoryBarrier();
         View.Write(Protocol.HMagic, Protocol.Magic);
@@ -59,7 +59,7 @@ internal sealed class FakeBridge : IDisposable
         View.Write(off + Protocol.EFlags, flags);
         View.Write(off + Protocol.EButton, button);
         View.Write(off + Protocol.EDown, down ? 1u : 0u);
-        View.Write(off + Protocol.ETps, 240.0);
+        View.Write(off + Protocol.ETps, 480.0);
         var name = new byte[Protocol.LevelNameSize];
         var nb = Encoding.UTF8.GetBytes(LevelName);
         Array.Copy(nb, name, Math.Min(nb.Length, name.Length - 1));
@@ -75,6 +75,7 @@ internal sealed class FakeBridge : IDisposable
     public void Init(uint flags = P | A) { Publish(BridgeEventType.LevelInit, 0, flags); }
     public void State(uint frame, uint flags = P | A) { Publish(BridgeEventType.State, frame, flags); }
     public void Reset(uint frame, uint flags = P | A) { Publish(BridgeEventType.Reset, frame, flags); }
+    public void StartPos(uint frame) { Publish(BridgeEventType.Reset, frame, P | A | Protocol.FlagAttemptStart); }
     public void Press(uint frame, uint flags = P | A) { Publish(BridgeEventType.Input, frame, flags, 1, true); }
     public void Release(uint frame, uint flags = P | A) { Publish(BridgeEventType.Input, frame, flags, 1, false); }
     public void Complete(uint frame) { Publish(BridgeEventType.Complete, frame, P); }
@@ -213,7 +214,7 @@ internal static class Program
                 Check.Equal(1, r.Version, "version");
                 Check.Equal(4242, r.LevelId, "level id");
                 Check.Equal("Test Level", r.LevelName, "level name");
-                Check.Equal(240.0, r.Tps, "tps");
+                Check.Equal(480.0, r.Tps, "tps");
                 Check.Inputs(r.Inputs, 240, true, 250, false, 480, true, 600, false, 800, true, 810, false);
                 Check.True(Path.GetFileName(rig.Files()[0]).StartsWith("Test_Level_4242_"), "file name pattern");
                 Check.Equal(0, Directory.GetFiles(rig.Dir, "*.tmp").Length, "no temp files left");
@@ -591,6 +592,147 @@ internal static class Program
             string err;
             Check.True(ReplayStore.Load(p, out err) == null && err.Contains("too large"), "rejected: " + err);
             Directory.Delete(dir, true);
+        });
+
+        // ---------- start positions ----------
+        Func<int, string, int[], Replay> tapes = (id, name, presses) =>
+        {
+            var r = new Replay { LevelId = id, LevelName = name };
+            foreach (int f in presses) { r.Inputs.Add(new InputEv(f, true)); r.Inputs.Add(new InputEv(f + 10, false)); }
+            return r;
+        };
+
+        Test("start pos: lane begins at the right input, earlier clicks aren't misses, judging lines up", () =>
+        {
+            using (var rig = new Rig())
+            {
+                ReplayStore.Save(tapes(4242, "Test Level", new[] { 101, 2001, 5001, 9001 }), DateTime.Now);
+                rig.Pump(); rig.Bridge.Init(); rig.Bridge.Reset(0); rig.Pump();
+                Check.Equal(0, rig.Session.StartFrame, "from the start");
+
+                rig.Bridge.StartPos(4800);
+                rig.Pump();
+                var s = rig.Session;
+                Check.Equal(4800, s.StartFrame, "start frame");
+                Check.True(s.DisplayTick >= 4800 && s.DisplayTick < 4830, "lane jumps to the start pos: " + s.DisplayTick);
+                Check.Equal(5001, s.Chart.Notes[s.Chart.UpperBound(s.DisplayTick)].Tick, "next cue is the first one after it");
+                Check.Equal(0, s.Count(Judgement.Miss), "skipped clicks aren't misses");
+                Check.True(s.Toast.Contains("0:10.0") && s.Toast.Contains("2 clicks"), "toast: " + s.Toast);
+
+                rig.Bridge.State(4999); rig.Bridge.Press(5001); rig.Bridge.Release(5011); rig.Pump();
+                Check.Equal(1, s.Count(Judgement.Perfect), "on-time click is PERFECT");
+                Check.Equal(0, s.Count(Judgement.Miss), "still no misses");
+
+                rig.Bridge.StartPos(4800); rig.Pump();       // die, restart from the same start pos
+                Check.Equal(0, s.Count(Judgement.Perfect), "new attempt clears the score");
+                Check.Equal(5001, s.Chart.Notes[s.Chart.UpperBound(s.DisplayTick)].Tick, "same cue again");
+
+                rig.Bridge.StartPos(8640); rig.Pump();       // switch to a later start pos
+                Check.Equal(9001, s.Chart.Notes[s.Chart.UpperBound(s.DisplayTick)].Tick, "follows the switch");
+                rig.Bridge.Reset(0); rig.Pump();             // start pos off
+                Check.Equal(101, s.Chart.Notes[s.Chart.UpperBound(s.DisplayTick)].Tick, "back to the first click");
+            }
+        });
+
+        Test("start pos: checkpoint respawn after it keeps the score so far", () =>
+        {
+            using (var rig = new Rig())
+            {
+                ReplayStore.Save(tapes(4242, "Test Level", new[] { 101, 5001, 6001 }), DateTime.Now);
+                rig.Pump(); rig.Bridge.Init(); rig.Bridge.StartPos(4800); rig.Pump();
+                rig.Bridge.State(5001); rig.Bridge.Press(5001); rig.Bridge.Release(5011); rig.Pump();
+                rig.Bridge.Reset(5500);                      // no AttemptStart flag: a checkpoint
+                rig.Pump();
+                Check.Equal(4800, rig.Session.StartFrame, "attempt still began at the start pos");
+                Check.Equal(1, rig.Session.Count(Judgement.Perfect), "score kept");
+                Check.Equal(0, rig.Session.Count(Judgement.Miss), "no false misses");
+            }
+        });
+
+        Test("start pos: attaching mid-level doesn't count earlier notes as misses", () =>
+        {
+            using (var rig = new Rig())
+            {
+                ReplayStore.Save(tapes(4242, "Test Level", new[] { 101, 2001, 5001 }), DateTime.Now);
+                rig.Pump(); rig.Bridge.State(4800); rig.Pump();
+                Check.Equal(0, rig.Session.Count(Judgement.Miss), "no false misses");
+            }
+        });
+
+        Test("start pos copy uses the original level's replay", () =>
+        {
+            using (var rig = new Rig())
+            {
+                ReplayStore.Save(tapes(1, "Sweater Weather", new[] { 101, 9001 }), new DateTime(2026, 1, 1));
+                ReplayStore.Save(tapes(2, "Sweater Weather star", new[] { 101, 301 }), new DateTime(2026, 1, 2)); // partial
+                ReplayStore.Save(tapes(3, "Sweater Song", new[] { 101, 9001 }), new DateTime(2026, 1, 3));
+                string path;
+                Check.Equal(2, ReplayStore.FindFor(2, "Sweater Weather star", 0, out path).LevelId, "own replay from the start");
+                Check.Equal(1, ReplayStore.FindFor(2, "Sweater Weather star", 4800, out path).LevelId, "original once its own runs out");
+                Check.Equal(1, ReplayStore.FindFor(9, "Sweater Weather StartPos", 4800, out path).LevelId, "copy with no replay of its own");
+                Check.True(ReplayStore.FindFor(9, "Sweater Weather", 0, out path) == null, "a different level with the same name, normal play: no cues");
+                Check.True(ReplayStore.FindFor(9, "Unrelated", 4800, out path) == null, "unrelated level: no cues");
+            }
+        });
+
+        Test("start pos copy names reduce to the level's name", () =>
+        {
+            foreach (var n in new[] { "NutZ StartPos", "NutZ start pos", "NutZ SP", "NutZ sp 2", "NutZ copy", "NutZ (startpos)", "nutz" })
+                Check.Equal("nutz", ReplayStore.BaseName(n), n);
+            Check.Equal("sweater weather", ReplayStore.BaseName("Sweater Weather star"), "cut at 20 characters");
+            Check.Equal("dark star", ReplayStore.BaseName("Dark Star"), "a real 'star' stays");
+            Check.Equal("stereo madness 2", ReplayStore.BaseName("Stereo Madness 2"), "numbers stay");
+            Check.Equal("startpos", ReplayStore.BaseName("startpos"), "never empty");
+        });
+
+        Test("recording from a start pos patches that part of the replay", () =>
+        {
+            using (var rig = new Rig())
+            {
+                ReplayStore.Save(tapes(4242, "Test Level", new[] { 101, 5001, 6001, 9001 }), new DateTime(2026, 1, 1));
+                rig.Pump(); rig.Bridge.Init(); rig.Bridge.StartPos(4800); rig.Pump();
+                rig.Session.ToggleRecord();
+                rig.Bridge.StartPos(4800); rig.Pump();
+                Check.Equal(RecorderState.Recording, rig.Session.Recorder.State, "take starts at a start pos");
+                rig.Bridge.Press(5051); rig.Bridge.Release(5061); rig.Bridge.State(7000); rig.Pump();
+                rig.Session.ToggleRecord();
+                string path;
+                var r = ReplayStore.FindLatest(4242, "Test Level", out path);
+                Check.Inputs(r.Inputs, 101, true, 111, false, 5051, true, 5061, false, 9001, true, 9011, false);
+            }
+        });
+
+        Test("restarting at a start pos clears the take; splice closes open presses", () =>
+        {
+            using (var rig = new Rig())
+            {
+                rig.Pump(); rig.Bridge.Init(); rig.Pump(); rig.Session.ToggleRecord();
+                rig.Bridge.StartPos(4800); rig.Bridge.Press(5001); rig.Bridge.Release(5011); rig.Bridge.StartPos(4800); rig.Pump();
+                Check.Equal(0, rig.Session.Recorder.Count, "take cleared");
+            }
+            var old = new List<InputEv> { new InputEv(50, true), new InputEv(150, false), new InputEv(290, true), new InputEv(310, false), new InputEv(400, true), new InputEv(410, false) };
+            var take = new List<InputEv> { new InputEv(120, true), new InputEv(130, false), new InputEv(280, true) };
+            Check.Inputs(Recorder.Splice(old, take, 100, 300), 50, true, 100, false, 120, true, 130, false, 280, true, 300, false, 400, true, 410, false);
+        });
+
+        // ---------- frame rate ----------
+        Test("frame rate: old recordings keep their counter frames, real 240 TPS macros are doubled", () =>
+        {
+            var raw = new List<InputEv> { new InputEv(731, true), new InputEv(833, false), new InputEv(909, true), new InputEv(948, false) };
+            Check.Inputs(FrameRate.ToNative(raw, 240), 731, true, 833, false, 909, true, 948, false);
+            var real = new List<InputEv> { new InputEv(100, true), new InputEv(105, false), new InputEv(201, true), new InputEv(210, false) };
+            Check.Inputs(FrameRate.ToNative(real, 240), 200, true, 210, false, 402, true, 420, false);
+            Check.Inputs(FrameRate.ToNative(real, 480), 100, true, 105, false, 201, true, 210, false);
+        });
+
+        Test("bridges older than v2.2.0 are read at the real rate", () =>
+        {
+            using (var rig = new Rig())
+            {
+                rig.Bridge.View.Write(Protocol.HBuild, 0x00020100u);
+                rig.Pump(); rig.Bridge.Init(); rig.Pump();
+                Check.Equal(480.0, rig.Session.Tps, "tps");
+            }
         });
 
         // ---------- launch-time bridge install ----------

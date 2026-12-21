@@ -13,6 +13,8 @@ namespace Sync
         private readonly List<InputEv> timeline = new List<InputEv>();
         private readonly Func<DateTime> clock;
         private bool held;
+        private int takeStart;   // frame the take began at: 0, or a start position
+        private int takeEnd;     // last frame reached
         private int levelId;
         private string levelName = "";
 
@@ -20,6 +22,10 @@ namespace Sync
         public string LastError { get; private set; }
         public string LastSavedPath { get; private set; }
         public Replay PendingReplay { get; private set; }   // kept in memory when saving failed
+
+        // The replay shown while recording. A take from a start position only covers part of the
+        // level, so on save it replaces that part of this replay and keeps the rest.
+        public Replay BaseReplay { get; set; }
 
         public int Count { get { return timeline.Count; } }
         public IList<InputEv> Timeline { get { return timeline; } }
@@ -54,6 +60,8 @@ namespace Sync
         // Feed every bridge event, in order. Returns true when this event ended a take.
         public bool OnEvent(BridgeEvent e)
         {
+            if (State == RecorderState.Recording && e.Type != BridgeEventType.LevelInit && e.Type != BridgeEventType.Quit)
+                takeEnd = (int)e.Frame;
             switch (e.Type)
             {
                 case BridgeEventType.LevelInit:
@@ -62,10 +70,10 @@ namespace Sync
                     return false;
 
                 case BridgeEventType.Reset:
-                    if (State == RecorderState.Armed && e.Practice && e.Frame <= 1) { StartTake(e, e.LevelName); return false; }
+                    if (State == RecorderState.Armed && e.Practice && e.AttemptStart) { StartTake(e, e.LevelName); return false; }
                     if (State == RecorderState.Recording)
                     {
-                        if (e.Frame <= 1) { timeline.Clear(); held = false; }  // full restart clears the take
+                        if (e.AttemptStart) StartTake(e, e.LevelName);  // full restart clears the take
                         else TrimAt((int)e.Frame);
                     }
                     return false;
@@ -73,7 +81,7 @@ namespace Sync
                 case BridgeEventType.PracticeChanged:
                     if (e.Practice)
                     {
-                        if (State == RecorderState.Armed && e.Frame <= 1) StartTake(e, e.LevelName);
+                        if (State == RecorderState.Armed && e.AttemptStart) StartTake(e, e.LevelName);
                     }
                     else if (State == RecorderState.Recording)
                     {
@@ -90,7 +98,7 @@ namespace Sync
                     return false;
 
                 case BridgeEventType.Complete:
-                    if (State == RecorderState.Recording) { Stop("level completed"); return true; }
+                    if (State == RecorderState.Recording) { takeEnd = int.MaxValue; Stop("level completed"); return true; }
                     return false;
 
                 case BridgeEventType.Quit:
@@ -108,6 +116,7 @@ namespace Sync
             SetLevel(e.LevelId, name);
             timeline.Clear();
             held = false;
+            takeStart = takeEnd = (int)e.Frame;
             LastError = null;
             State = RecorderState.Recording;
         }
@@ -166,10 +175,30 @@ namespace Sync
             {
                 LevelId = levelId,
                 LevelName = levelName,
-                Tps = Replay.SupportedTps,
-                Inputs = new List<InputEv>(timeline)
+                Tps = Protocol.NativeTps,
+                Inputs = takeStart > 1 && BaseReplay != null
+                    ? Splice(BaseReplay.Inputs, timeline, takeStart, takeEnd)
+                    : new List<InputEv>(timeline)
             };
             return TrySave(replay, reason);
+        }
+
+        // old[< start] + take + old[> end], closing any press left open at a seam.
+        public static List<InputEv> Splice(IList<InputEv> old, IList<InputEv> take, int start, int end)
+        {
+            var r = new List<InputEv>(old.Count + take.Count);
+            foreach (var e in old) if (e.Frame < start) r.Add(e);
+            if (r.Count > 0 && r[r.Count - 1].Down) r.Add(new InputEv(start, false));
+            r.AddRange(take);
+            bool opened = false;
+            foreach (var e in old)
+            {
+                if (e.Frame <= end || (!opened && !e.Down)) continue; // skip the release of a replaced press
+                if (!opened && r.Count > 0 && r[r.Count - 1].Down) r.Add(new InputEv(end, false));
+                opened = true;
+                r.Add(e);
+            }
+            return r;
         }
 
         // Events were lost: stop with a clear error but keep what was captured.

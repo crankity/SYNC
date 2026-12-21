@@ -162,7 +162,7 @@ namespace Sync
                 Flags = BitConverter.ToUInt32(slotBuf, Protocol.EFlags),
                 Button = BitConverter.ToUInt32(slotBuf, Protocol.EButton),
                 Down = BitConverter.ToUInt32(slotBuf, Protocol.EDown) != 0,
-                Tps = BitConverter.ToDouble(slotBuf, Protocol.ETps)
+                Tps = BridgeBuild < Protocol.FirstBuildWithRealTps ? Protocol.NativeTps : BitConverter.ToDouble(slotBuf, Protocol.ETps)
             };
             UpdateName();
             e.LevelName = LevelName;

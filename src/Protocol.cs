@@ -20,7 +20,13 @@ namespace Sync
             EDown = 28, ETps = 32, ELevelName = 40, LevelNameSize = 88;
 
         public const uint FlagPractice = 1, FlagPaused = 2, FlagDead = 4, FlagPlatformer = 8,
-            FlagActive = 16, FlagPlayerTwo = 64;
+            FlagActive = 16, FlagAttemptStart = 32, FlagPlayerTwo = 64;
+
+        // The game's frame counter (m_currentProgress) advances by 2 per 240 Hz physics step.
+        public const double NativeTps = 480;
+
+        // Bridges before v2.2.0 sent the same counter but labelled it 240 TPS.
+        public const uint FirstBuildWithRealTps = 0x00020200;
 
         public const uint JumpButton = 1;
 
@@ -57,6 +63,8 @@ namespace Sync
         public bool Paused { get { return (Flags & Protocol.FlagPaused) != 0; } }
         public bool Dead { get { return (Flags & Protocol.FlagDead) != 0; } }
         public bool Active { get { return (Flags & Protocol.FlagActive) != 0; } }
+        // This reset began a new attempt (level start or start position), not a checkpoint respawn.
+        public bool AttemptStart { get { return (Flags & Protocol.FlagAttemptStart) != 0 || Frame <= 1; } }
         public bool PlayerTwo { get { return (Flags & Protocol.FlagPlayerTwo) != 0; } }
     }
 }

@@ -15,17 +15,43 @@ namespace Sync
         public InputEv(int frame, bool down) { Frame = frame; Down = down; }
     }
 
+    // Converts input frames to the game's own counter rate (480 per second).
+    internal static class FrameRate
+    {
+        public static List<InputEv> ToNative(List<InputEv> inputs, double rate)
+        {
+            if (Math.Abs(rate - Protocol.NativeTps) < 1e-9) return inputs;
+            if (Math.Abs(rate - 240) < 1e-9 && AreCounterFrames(inputs)) return inputs;
+            double scale = Protocol.NativeTps / rate;
+            var r = new List<InputEv>(inputs.Count);
+            foreach (var e in inputs) r.Add(new InputEv((int)Math.Round(e.Frame * scale), e.Down));
+            return r;
+        }
+
+        // Files labelled 240 TPS may really hold raw counter values: SYNC did this before v3.1.
+        // The counter moves in steps of 2 and presses are stamped at counter - 1, so raw
+        // presses are practically all odd, while real 240 TPS frames are odd about half the time.
+        private static bool AreCounterFrames(List<InputEv> inputs)
+        {
+            int presses = 0, odd = 0;
+            foreach (var e in inputs)
+                if (e.Down) { presses++; if ((e.Frame & 1) == 1) odd++; }
+            return presses > 0 && odd >= presses * 0.9;
+        }
+    }
+
     // Versioned replay file (*.cguide.json). Contains only the surviving input timeline
     // and level metadata: no checkpoint snapshots, positions or physics.
     internal sealed class Replay
     {
         public const int CurrentVersion = 1;
-        public const double SupportedTps = 240;
 
         public int Version = CurrentVersion;
         public int LevelId;
         public string LevelName = "";
-        public double Tps = SupportedTps;
+        public double Tps = Protocol.NativeTps;   // always native once loaded
+
+        public int LastFrame { get { return Inputs.Count == 0 ? 0 : Inputs[Inputs.Count - 1].Frame; } }
         public List<InputEv> Inputs = new List<InputEv>();
 
         public string ToJson()
@@ -96,7 +122,7 @@ namespace Sync
             object tpsObj;
             if (!map.TryGetValue("Tps", out tpsObj) || !IsNumber(tpsObj)) { error = "Missing Tps"; return null; }
             r.Tps = Convert.ToDouble(tpsObj, CultureInfo.InvariantCulture);
-            if (Math.Abs(r.Tps - SupportedTps) > 1e-9) { error = "Unsupported TPS " + r.Tps; return null; }
+            if (r.Tps != Protocol.NativeTps && r.Tps != 240) { error = "Unsupported TPS " + r.Tps; return null; }
 
             object inputsObj;
             if (!map.TryGetValue("Inputs", out inputsObj)) { error = "Missing Inputs"; return null; }
@@ -120,6 +146,8 @@ namespace Sync
                 prev = frame;
                 r.Inputs.Add(new InputEv(frame, (bool)down));
             }
+            r.Inputs = FrameRate.ToNative(r.Inputs, r.Tps);
+            r.Tps = Protocol.NativeTps;
             return r;
         }
 
@@ -216,6 +244,83 @@ namespace Sync
                 if (r != null && r.LevelId == levelId && r.LevelName == levelName) { path = files[i]; return r; }
             }
             return null;
+        }
+
+        // The replay to show for an attempt that begins at startFrame (0 = level start).
+        // An exact id + name match wins if it still has clicks after startFrame. Start-position
+        // copies are separate levels with their own id, so for those (or when playing from a
+        // start position) a replay of the same level under its plain name is used as well.
+        public static Replay FindFor(int levelId, string levelName, int startFrame, out string path)
+        {
+            var exact = FindLatest(levelId, levelName, out path);
+            if (exact != null && exact.LastFrame > startFrame) return exact;
+            if (startFrame <= 1 && !IsStartPosName(levelName)) return exact;
+
+            string key = BaseName(levelName);
+            string[] files;
+            try { files = Directory.Exists(Dir) ? Directory.GetFiles(Dir, "*" + Extension) : new string[0]; }
+            catch (Exception) { return exact; }
+            Array.Sort(files, delegate(string a, string b) { return string.CompareOrdinal(Stamp(b), Stamp(a)); }); // newest first
+            foreach (var f in files)
+            {
+                if (BaseName(NamePart(f)) != key) continue; // cheap file-name check before parsing
+                string err;
+                var r = Load(f, out err);
+                if (r != null && BaseName(r.LevelName) == key && r.LastFrame > startFrame) { path = f; return r; }
+            }
+            return exact;
+        }
+
+        // <name>_<id>_<stamp>.cguide.json
+        private static string Stamp(string file)
+        {
+            string n = Path.GetFileName(file);
+            return n.Substring(n.LastIndexOf('_') + 1);
+        }
+
+        private static string NamePart(string file)
+        {
+            string n = Path.GetFileName(file);
+            for (int i = 0; i < 2; i++)
+            {
+                int cut = n.LastIndexOf('_');
+                if (cut <= 0) break;
+                n = n.Substring(0, cut);
+            }
+            return n;
+        }
+
+        public static bool IsStartPosName(string name) { return BaseName(name) != string.Join(" ", Words(name)); }
+
+        // "NutZ StartPos", "NutZ sp 2" and "NutZ copy" -> "nutz". GD cuts names at 20 characters, so
+        // "Sweater Weather star" is "Sweater Weather startpos" with the end missing.
+        public static string BaseName(string name)
+        {
+            var w = new List<string>(Words(name));
+            bool truncated = (name ?? "").Trim().Length >= 20;
+            while (w.Count > 1)
+            {
+                string last = w[w.Count - 1];
+                int n;
+                if (IsMarker(last)) w.RemoveAt(w.Count - 1);
+                else if (w.Count > 2 && int.TryParse(last, out n) && IsMarker(w[w.Count - 2])) w.RemoveRange(w.Count - 2, 2);
+                else if (truncated && last.Length >= 2 && "startpos".StartsWith(last, StringComparison.Ordinal)) w.RemoveAt(w.Count - 1);
+                else break;
+                truncated = false;
+            }
+            return string.Join(" ", w.ToArray());
+        }
+
+        private static bool IsMarker(string w)
+        {
+            return w == "startpos" || w == "startposes" || w == "startposition" || w == "pos" || w == "sp" || w == "copy" || w == "start";
+        }
+
+        private static string[] Words(string name)
+        {
+            var sb = new StringBuilder();
+            foreach (char c in (name ?? "").ToLowerInvariant()) sb.Append(char.IsLetterOrDigit(c) ? c : ' ');
+            return sb.ToString().Split(new[] { ' ' }, StringSplitOptions.RemoveEmptyEntries);
         }
     }
 }

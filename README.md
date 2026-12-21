@@ -14,7 +14,7 @@ Geometry Dash + SYNC Bridge (Geode mod)  --Local\CircleGuide-v1-->  SYNC.exe (ca
 ```
 
 - **SYNC Bridge** (`bridge/`) is a small read-only Geode mod for GD 2.2091 / Geode 6.1.0. It never presses buttons or changes gameplay. It publishes:
-  - the simulation frame `PlayLayer::m_gameState.m_currentProgress` (240 TPS)
+  - the simulation frame `PlayLayer::m_gameState.m_currentProgress`, made absolute on start positions. The counter runs at 480 per second: GD adds 2 per 240 Hz physics step
   - level ID and name
   - practice, paused, dead, platformer and active flags
   - player one's jump presses and releases
@@ -53,7 +53,18 @@ Replays are saved as versioned JSON in `%APPDATA%\SYNC\replays\<level>_<id>_<tim
 - If saving fails, the take stays in memory until you use **Retry save**.
 - On loading, SYNC rejects files with the wrong version or TPS, an oversized file, negative or out-of-order frames, or bad entries.
 
-Cues appear only for the newest replay whose level ID **and** name match the level you're playing. You can also drag a `.gdr` macro (zBot 3, xdBot and other GDR v1 bots) onto the lane to import it as a replay.
+Files saved before v3.1 are labelled 240 TPS but hold the same 480-per-second counter; SYNC recognises and reads them correctly.
+
+Cues appear only for the newest replay whose level ID **and** name match the level you're playing. Start positions are the one exception, described below. You can also drag a `.gdr` macro (zBot 3, xdBot and other GDR v1 bots) onto the lane to import it as a replay.
+
+## Start positions
+
+SYNC detects start positions by itself. When an attempt begins at one, the lane jumps to the first click after it, and earlier clicks don't count as misses. Switching start positions, or turning them off, moves the lane on the next attempt.
+
+- **How it finds the spot:** GD's frame counter restarts at 0 on a start position, so the bridge adds the start position's own level time. GD calculates that time with speed portals included, to sync the music.
+- **Start-pos copies:** a copy such as *NutZ StartPos* is a separate level with its own ID. If it has no replay that reaches the start position, SYNC uses one from the original (*NutZ*). It matches names after dropping endings like `startpos`, `sp` and `copy`, including ones cut off by GD's 20-character limit.
+- **Recording from a start position** replaces only the part you played and keeps the rest of the replay.
+- Platformer levels aren't supported, because they have no fixed timeline.
 
 ## Install
 

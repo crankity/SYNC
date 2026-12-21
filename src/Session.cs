@@ -31,7 +31,8 @@ namespace Sync
 
         // Timeline
         public double DisplayTick;
-        public double Tps = 240;
+        public double Tps = Protocol.NativeTps;
+        public int StartFrame { get; private set; }   // where the current attempt began (start position)
         private double lastFrame, lastFrameAt, lastEventAt;
         private bool active, snapNext;
 
@@ -144,7 +145,8 @@ namespace Sync
                 case BridgeEventType.Reset:
                     Completed = false;
                     Observe(e, true);
-                    OnReset((int)e.Frame);
+                    if (e.AttemptStart) BeginAttempt((int)e.Frame);
+                    OnReset((int)e.Frame, e.AttemptStart);
                     break;
 
                 case BridgeEventType.PracticeChanged:
@@ -188,7 +190,26 @@ namespace Sync
             JumpHeld = false;
             Combo = MaxCombo = 0;
             LastJudge = Judgement.None;
+            StartFrame = 0;
             LoadChartForLevel();
+            if (Chart != null) missCursor = Chart.LowerBound(e.Frame); // attached mid-level: earlier notes aren't misses
+        }
+
+        // A new attempt from the level start or from a start position. The same replay normally
+        // serves both; look again only when the start moved or nothing usable is loaded.
+        private void BeginAttempt(int frame)
+        {
+            if (frame <= 1) frame = 0;
+            bool moved = frame != StartFrame;
+            StartFrame = frame;
+            if (!moved) return;
+            LoadChartForLevel();
+            if (frame == 0 || CuesHidden) return;
+            double sec = frame / Tps;
+            string at = "Start pos at " + (int)(sec / 60) + ":" + (sec % 60).ToString("00.0");
+            int left = Chart == null ? 0 : Chart.Notes.Count - Chart.LowerBound(frame);
+            ShowToast(left > 0 ? at + " \u00B7 " + left + " clicks from here"
+                : Chart != null ? at + " is past the end of this replay" : at + " \u00B7 no replay for this level", 3);
         }
 
         private void LeaveLevel()
@@ -202,11 +223,13 @@ namespace Sync
             ResetJudging();
         }
 
-        // Cues only for a replay whose level ID and name both match.
+        // Cues only for a replay whose level ID and name both match, or, on start positions,
+        // a replay of the same level under its plain name.
         public void LoadChartForLevel()
         {
             string path;
-            var r = ReplayStore.FindLatest(LevelId, LevelName, out path);
+            var r = ReplayStore.FindFor(LevelId, LevelName, StartFrame, out path);
+            Recorder.BaseReplay = r;
             Chart = r != null ? Chart.FromReplay(r) : null;
             ChartPath = path;
             ResetJudging();
@@ -216,7 +239,7 @@ namespace Sync
         {
             double est = lastFrame;
             if (active && !Completed) est += Math.Min(Math.Max(0, t - lastFrameAt), MaxExtrapolate) * Tps;
-            if (snapNext || est < DisplayTick - 3) { DisplayTick = est; snapNext = false; }
+            if (snapNext || est < DisplayTick - Tps * 0.0125) { DisplayTick = est; snapNext = false; }
             else if (est > DisplayTick) DisplayTick = est;
         }
 
@@ -266,7 +289,9 @@ namespace Sync
 
         private void AfterSave()
         {
-            if (InLevel) LoadChartForLevel();
+            if (!InLevel) return;
+            LoadChartForLevel();
+            if (Chart != null) missCursor = Chart.LowerBound(DisplayTick);
         }
 
         public void Import(string path)
@@ -371,20 +396,21 @@ namespace Sync
         }
 
         // Respawn at frame F: notes from F onward become playable again (event-driven, not per frame).
-        private void OnReset(int f)
+        // A new attempt also clears the score, and starts counting misses at its own start frame.
+        private void OnReset(int f, bool newAttempt)
         {
             JumpHeld = false;
             Combo = 0;
             LastJudge = Judgement.None;
             if (Chart == null) return;
-            if (f <= 1) { ResetJudging(); return; }
+            if (newAttempt) { ResetJudging(); missCursor = Chart.LowerBound(f); return; }
             int idx = Chart.LowerBound(f);
             for (int i = idx; i < Chart.Notes.Count; i++)
             {
                 var n = Chart.Notes[i];
                 if (n.Judge != Judgement.None) { Uncount(n.Judge); n.Judge = Judgement.None; }
             }
-            if (missCursor > idx) missCursor = idx;
+            missCursor = idx;
         }
 
         private void ResetJudging()

@@ -19,7 +19,7 @@ namespace Sync
         public string Title = "";
         public int LevelId;
         public string LevelName = "";
-        public float Tps = 240f;
+        public float Tps = (float)Protocol.NativeTps;
         public List<Note> Notes = new List<Note>();
         public int MaxHoldTicks;   // longest hold, lets the renderer binary-search visible notes
 
