@@ -32,7 +32,7 @@ namespace {
 
 constexpr uint32_t kMagic = 0x31474343;   // "CCG1"
 constexpr uint32_t kProtocolVersion = 1;
-constexpr uint32_t kBuildId = 0x00020200; // bridge v2.2.0
+constexpr uint32_t kBuildId = 0x00020300; // bridge v2.3.0
 constexpr uint32_t kSlotCount = 4096;
 // GD 2.208+ advances m_currentProgress by 2 per 240 Hz physics step (1 per half step),
 // so the frame counter runs at 480 per second.
@@ -83,7 +83,9 @@ struct Event {
     uint32_t button;         // 24
     uint32_t down;           // 28
     double tps;              // 32
-    char levelName[88];      // 40
+    char levelName[80];      // 40
+    float x;                 // 120  player one's position along the level
+    uint32_t reserved;       // 124
 };
 
 struct Shared {
@@ -104,6 +106,7 @@ static_assert(offsetof(Event, button) == 24);
 static_assert(offsetof(Event, down) == 28);
 static_assert(offsetof(Event, tps) == 32);
 static_assert(offsetof(Event, levelName) == 40);
+static_assert(offsetof(Event, x) == 120);
 static_assert(offsetof(Shared, slots) == 64);
 static_assert(sizeof(Shared) == 64 + 4096 * 128);
 static_assert(std::atomic_ref<uint64_t>::required_alignment <= 8);
@@ -115,7 +118,7 @@ uint64_t g_seq = 0;
 // Per-level state (main thread only).
 PlayLayer* g_activeLayer = nullptr;
 int32_t g_levelId = 0;
-char g_levelName[88] = {};
+char g_levelName[80] = {};
 uint32_t g_startFrame = 0;         // absolute frame where this attempt began (start position), else 0
 bool g_suppressInputs = false;     // true while resetLevel runs (game-generated releases)
 bool g_lastDown[2] = {false, false};
@@ -183,6 +186,13 @@ uint32_t flagsFor(PlayLayer* pl) {
     return f;
 }
 
+// Physics position while playing; right after a reset only the node position is up to date.
+float playerX() {
+    if (!g_activeLayer || !g_activeLayer->m_player1) return 0.f;
+    auto* p = g_activeLayer->m_player1;
+    return g_activeLayer->m_gameState.m_currentProgress <= 1 ? p->getPositionX() : static_cast<float>(p->m_position.x);
+}
+
 // Publish order: slot seq = 0, payload, release fence, slot seq = S, header seq = S.
 void publish(uint32_t type, uint32_t frame, uint32_t flags, uint32_t button = 0, bool down = false) {
     if (!g_shm) return;
@@ -200,6 +210,8 @@ void publish(uint32_t type, uint32_t frame, uint32_t flags, uint32_t button = 0,
     slot.down = down ? 1u : 0u;
     slot.tps = kTps;
     std::memcpy(slot.levelName, g_levelName, sizeof(slot.levelName));
+    slot.x = playerX();
+    slot.reserved = 0;
 
     std::atomic_thread_fence(std::memory_order_release);
     std::atomic_ref<uint64_t>(slot.seq).store(s, std::memory_order_release);

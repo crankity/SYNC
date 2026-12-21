@@ -164,6 +164,8 @@ namespace Sync
                 Down = BitConverter.ToUInt32(slotBuf, Protocol.EDown) != 0,
                 Tps = BridgeBuild < Protocol.FirstBuildWithRealTps ? Protocol.NativeTps : BitConverter.ToDouble(slotBuf, Protocol.ETps)
             };
+            e.HasX = BridgeBuild >= Protocol.CurrentBuild;
+            if (e.HasX) e.X = BitConverter.ToSingle(slotBuf, Protocol.EX);
             UpdateName();
             e.LevelName = LevelName;
             return e;

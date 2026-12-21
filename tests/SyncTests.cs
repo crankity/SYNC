@@ -22,6 +22,8 @@ internal sealed class FakeBridge : IDisposable
     public readonly MemoryMappedFile Mmf;
     public readonly MemoryMappedViewAccessor View;
     public ulong Seq;
+    public uint Build = Protocol.CurrentBuild;
+    public Func<uint, float> XAt = f => 0f;   // position reported for a frame
     public int LevelId = 4242;
     public string LevelName = "Test Level";
 
@@ -41,7 +43,7 @@ internal sealed class FakeBridge : IDisposable
         View.WriteArray(4, zero, 0, zero.Length);
         View.Write(Protocol.HVersion, Protocol.Version);
         View.Write(Protocol.HPid, pid);
-        View.Write(Protocol.HBuild, 0x00020200u);
+        View.Write(Protocol.HBuild, Build);
         Seq = 0;
         Thread.MemoryBarrier();
         View.Write(Protocol.HMagic, Protocol.Magic);
@@ -64,6 +66,7 @@ internal sealed class FakeBridge : IDisposable
         var nb = Encoding.UTF8.GetBytes(LevelName);
         Array.Copy(nb, name, Math.Min(nb.Length, name.Length - 1));
         View.WriteArray(off + Protocol.ELevelName, name, 0, name.Length);
+        View.Write(off + Protocol.EX, XAt(frame));
         Thread.MemoryBarrier();
         View.Write(off + Protocol.ESeq, s);
         View.Write(Protocol.HPublishedSeq, s);
@@ -713,6 +716,82 @@ internal static class Program
             var old = new List<InputEv> { new InputEv(50, true), new InputEv(150, false), new InputEv(290, true), new InputEv(310, false), new InputEv(400, true), new InputEv(410, false) };
             var take = new List<InputEv> { new InputEv(120, true), new InputEv(130, false), new InputEv(280, true) };
             Check.Inputs(Recorder.Splice(old, take, 100, 300), 50, true, 100, false, 120, true, 130, false, 280, true, 300, false, 400, true, 410, false);
+        });
+
+        Test("start pos aligns by position, not by the calculated time", () =>
+        {
+            using (var rig = new Rig())
+            {
+                // Record from the start. The real run is at x = frame / 2.
+                rig.Bridge.XAt = f => f * 0.5f;
+                rig.StartTake();
+                for (uint f = 8; f <= 6400; f += 8)
+                {
+                    rig.Bridge.State(f);
+                    if (f == 5000) { rig.Bridge.Press(5001); rig.Bridge.Release(5011); }
+                    if (f % 800 == 0) rig.Pump();
+                }
+                rig.Bridge.Reset(6000); rig.Bridge.State(6008);           // checkpoint respawn
+                rig.Bridge.Quit(6008); rig.Pump();
+                Check.Equal(1, rig.OnlyReplay().Inputs.FindAll(i => i.Down).Count, "recorded");
+                Check.True(File.Exists(Track.PathFor(rig.Files()[0])), "positions saved next to the replay");
+
+                // The start pos sits where the run was at frame 4800, but its calculated time says 4768.
+                rig.Bridge.XAt = f => (f + 32) * 0.5f;
+                rig.Bridge.Init(); rig.Bridge.StartPos(4768); rig.Pump();
+                var s = rig.Session;
+                Check.Equal(4800, s.StartFrame, "aligned to the recorded run");
+                rig.Bridge.State(4960); rig.Bridge.Press(4969); rig.Bridge.Release(4979); rig.Pump();
+                Check.Equal(1, s.Count(Judgement.Perfect), "click at the recorded spot is PERFECT");
+                Check.Equal(0.0, s.LastDeltaMs, "with no error");
+                rig.Bridge.StartPos(4768); rig.Bridge.State(4992); rig.Bridge.Press(5001); rig.Bridge.Release(5011); rig.Pump();
+                Check.Equal(0, s.Count(Judgement.Perfect), "32 frames late is no longer PERFECT");
+                Check.True(s.LastDeltaMs > 60, "and is shown as late: " + s.LastDeltaMs);
+            }
+        });
+
+        Test("older recordings learn positions from one run from the start", () =>
+        {
+            using (var rig = new Rig())
+            {
+                ReplayStore.Save(tapes(4242, "Test Level", new[] { 101, 5001 }), DateTime.Now);
+                rig.Bridge.XAt = f => f * 0.5f;
+                rig.Pump(); rig.Bridge.Init(); rig.Bridge.StartPos(4768); rig.Pump();
+                Check.Equal(4768, rig.Session.StartFrame, "calculated time until then");
+                Check.True(rig.Session.Toast.Contains("approximate"), "says so: " + rig.Session.Toast);
+                rig.Bridge.Reset(0);
+                for (uint f = 8; f <= 5600; f += 8) { rig.Bridge.State(f); if (f % 800 == 0) rig.Pump(); }
+                rig.Bridge.XAt = f => (f + 32) * 0.5f;
+                rig.Bridge.StartPos(4768); rig.Pump();
+                Check.Equal(4800, rig.Session.StartFrame, "aligned after the run");
+            }
+        });
+
+        Test("attaching mid start-pos attempt aligns too", () =>
+        {
+            using (var rig = new Rig())
+            {
+                string path = ReplayStore.Save(tapes(4242, "Test Level", new[] { 101, 5001 }), DateTime.Now);
+                var t = new Track(); for (int f = 0; f < 6000; f += 8) t.Add(f, f * 0.5f); t.Save(path);
+                rig.Bridge.XAt = f => (f + 32) * 0.5f;
+                rig.Pump(); rig.Bridge.State(4900); rig.Pump();
+                Check.True(rig.Session.DisplayTick >= 4932 && rig.Session.DisplayTick < 4960, "at " + rig.Session.DisplayTick);
+            }
+        });
+
+        Test("position lookup: repeats, gaps, estimates and save/load", () =>
+        {
+            var t = new Track { Estimated = true };
+            t.Add(0, 0); t.Add(8, 4); t.Add(16, 0); t.Add(24, 4);   // same spot three times
+            t.Add(5000, 900);                                       // lone point
+            int f;
+            Check.True(t.TryFind(2, 21, out f) && f == 20, "nearest to the estimate");
+            Check.True(!t.TryFind(500, 2500, out f), "never guesses across a gap");
+            Check.True(t.TryFind(901, 4970, out f) && f == 5000, "lone point matches exactly there");
+            Check.True(!t.TryFind(900, 1000, out f), "not from far away");
+            string p = Path.Combine(Path.GetTempPath(), "sync-track-" + Guid.NewGuid().ToString("N"));
+            try { t.Save(p); t.Save(p); var b = Track.Load(p); Check.True(b.Estimated && b.Count == t.Count && b.LastFrame == 5000, "round trip"); }
+            finally { File.Delete(Track.PathFor(p)); }
         });
 
         // ---------- frame rate ----------

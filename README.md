@@ -61,7 +61,8 @@ Cues appear only for the newest replay whose level ID **and** name match the lev
 
 SYNC detects start positions by itself. When an attempt begins at one, the lane jumps to the first click after it, and earlier clicks don't count as misses. Switching start positions, or turning them off, moves the lane on the next attempt.
 
-- **How it finds the spot:** GD's frame counter restarts at 0 on a start position, so the bridge adds the start position's own level time. GD calculates that time with speed portals included, to sync the music.
+- **How it finds the spot:** the bridge reports your position in the level. Each recording stores where the run was at every moment (a `.track` file next to it), so SYNC looks up when the recorded run was at your start position. GD's own start position time is only used as a first guess: it is meant for syncing music and can be about 70 ms off.
+- **Recordings without positions** (made before v3.2, or imported macros) use the approximate time until you play the level once from its real start with that recording loaded. Practice mode works.
 - **Start-pos copies:** a copy such as *NutZ StartPos* is a separate level with its own ID. If it has no replay that reaches the start position, SYNC uses one from the original (*NutZ*). It matches names after dropping endings like `startpos`, `sp` and `copy`, including ones cut off by GD's 20-character limit.
 - **Recording from a start position** replaces only the part you played and keeps the rest of the replay.
 - Platformer levels aren't supported, because they have no fixed timeline.

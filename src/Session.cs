@@ -36,6 +36,14 @@ namespace Sync
         private double lastFrame, lastFrameAt, lastEventAt;
         private bool active, snapNext;
 
+        // Start position alignment
+        private Track replayTrack;               // positions of the run behind the loaded replay
+        private Track live = new Track();        // positions of the current run
+        private bool liveFromStart;              // 'live' began at the level start, so its frames are true
+        private int rawStart, frameOffset;       // bridge's start frame, and what to add to its frames
+        private bool calibrate;                  // attached mid-attempt: align on the next position
+        private Track unsavedTrack;              // belongs to a take whose saving failed
+
         // Cues & judging
         public Chart Chart;
         public string ChartPath;
@@ -73,7 +81,7 @@ namespace Sync
 
         public bool Connected { get { return Status == LinkStatus.Connected; } }
         // The running game still has an older mod loaded: it was updated on disk but GD wasn't restarted.
-        public bool NeedsGameRestart { get { return Connected && !Demo && reader.BridgeBuild < Protocol.FirstBuildWithRealTps; } }
+        public bool NeedsGameRestart { get { return Connected && !Demo && reader.BridgeBuild < Protocol.CurrentBuild; } }
         public bool Practice { get { return (Flags & Protocol.FlagPractice) != 0; } }
         public bool Paused { get { return (Flags & Protocol.FlagPaused) != 0; } }
         public bool Dead { get { return (Flags & Protocol.FlagDead) != 0; } }
@@ -112,6 +120,7 @@ namespace Sync
                     Recorder.Stop(reader.GameExited ? "game exited" : "game restarted");
                     ReportStop();
                 }
+                KeepLiveTrack();
                 LeaveLevel();
             }
 
@@ -128,6 +137,7 @@ namespace Sync
 
         private void Handle(BridgeEvent e)
         {
+            AlignFrame(ref e);
             bool wasRecording = Recorder.State == RecorderState.Recording;
             Recorder.OnEvent(e);
             if (wasRecording && Recorder.State != RecorderState.Recording) ReportStop();
@@ -135,19 +145,16 @@ namespace Sync
             switch (e.Type)
             {
                 case BridgeEventType.LevelInit:
-                    EnterLevel(e);
                     Observe(e, true);
                     break;
 
                 case BridgeEventType.State:
-                    if (!InLevel || e.LevelId != LevelId || e.LevelName != LevelName) EnterLevel(e); // attached mid-level
                     Observe(e, false);
                     break;
 
                 case BridgeEventType.Reset:
                     Completed = false;
                     Observe(e, true);
-                    if (e.AttemptStart) BeginAttempt((int)e.Frame);
                     OnReset((int)e.Frame, e.AttemptStart);
                     break;
 
@@ -163,13 +170,60 @@ namespace Sync
 
                 case BridgeEventType.Complete:
                     Completed = true;
+                    KeepLiveTrack();
                     Observe(e, false);
                     break;
 
                 case BridgeEventType.Quit:
+                    KeepLiveTrack();
                     LeaveLevel();
                     break;
             }
+        }
+
+        // Level and attempt bookkeeping, then puts the event on the replay's own timeline.
+        private void AlignFrame(ref BridgeEvent e)
+        {
+            if (e.Type == BridgeEventType.LevelInit) { KeepLiveTrack(); EnterLevel(e); }
+            else if (e.Type == BridgeEventType.State && (!InLevel || e.LevelId != LevelId || e.LevelName != LevelName))
+            {
+                EnterLevel(e); // attached mid-level
+                calibrate = true;
+            }
+
+            bool newAttempt = e.Type == BridgeEventType.Reset && e.AttemptStart;
+            if (newAttempt) { KeepLiveTrack(); BeginAttempt(e); }
+            else if (calibrate && e.HasX && e.Active)
+            {
+                calibrate = false;
+                frameOffset = OffsetFor(e);
+            }
+            e.Frame = (uint)Math.Max(0, (int)e.Frame + frameOffset);
+
+            if (!e.HasX || !liveFromStart) return;
+            if (e.Type == BridgeEventType.Reset)
+            {
+                if (!newAttempt) live.TrimAt((int)e.Frame); // checkpoint: drop the failed part
+                live.Add((int)e.Frame, e.X);
+            }
+            else if (e.Type == BridgeEventType.State && e.Active) live.Add((int)e.Frame, e.X);
+        }
+
+        private int OffsetFor(BridgeEvent e)
+        {
+            int f;
+            return replayTrack != null && e.HasX && replayTrack.TryFind(e.X, (int)e.Frame, out f) ? f - (int)e.Frame : 0;
+        }
+
+        // A run from the level start teaches positions to a replay that has none, or only part.
+        private void KeepLiveTrack()
+        {
+            if (!liveFromStart || live.Count < 30 || Chart == null || ChartPath == null) return;
+            if (replayTrack != null && !replayTrack.Estimated && replayTrack.LastFrame >= live.LastFrame) return;
+            // An estimate may reach further than this run; keep it until the run covers it.
+            if (replayTrack != null && replayTrack.Estimated && replayTrack.LastFrame > live.LastFrame) return;
+            replayTrack = live.Clone();
+            try { replayTrack.Save(ChartPath); } catch (Exception) { }
         }
 
         private void Observe(BridgeEvent e, bool snap)
@@ -192,26 +246,35 @@ namespace Sync
             JumpHeld = false;
             Combo = MaxCombo = 0;
             LastJudge = Judgement.None;
-            StartFrame = 0;
+            StartFrame = rawStart = frameOffset = 0;
+            live = new Track();
+            liveFromStart = calibrate = false;
             LoadChartForLevel();
             if (Chart != null) missCursor = Chart.LowerBound(e.Frame); // attached mid-level: earlier notes aren't misses
         }
 
         // A new attempt from the level start or from a start position. The same replay normally
         // serves both; look again only when the start moved or nothing usable is loaded.
-        private void BeginAttempt(int frame)
+        private void BeginAttempt(BridgeEvent e)
         {
-            if (frame <= 1) frame = 0;
-            bool moved = frame != StartFrame;
-            StartFrame = frame;
-            if (!moved) return;
-            LoadChartForLevel();
-            if (frame == 0 || CuesHidden) return;
+            int raw = e.Frame <= 1 ? 0 : (int)e.Frame;
+            bool moved = raw != rawStart;
+            rawStart = StartFrame = raw;
+            calibrate = false;
+            frameOffset = 0;
+            live = new Track();
+            liveFromStart = raw == 0;
+            if (moved) LoadChartForLevel();
+            if (raw == 0) return;
+            frameOffset = OffsetFor(e);
+            int frame = StartFrame = Math.Max(0, raw + frameOffset);
+            if (!moved || CuesHidden) return;
             double sec = frame / Tps;
             string at = "Start pos at " + (int)(sec / 60) + ":" + (sec % 60).ToString("00.0");
             int left = Chart == null ? 0 : Chart.Notes.Count - Chart.LowerBound(frame);
             ShowToast(left > 0 ? at + " \u00B7 " + left + " clicks from here"
-                : Chart != null ? at + " is past the end of this replay" : at + " \u00B7 no replay for this level", 3);
+                    + (replayTrack == null ? "\nTiming is approximate until you play once from the level start" : "")
+                : Chart != null ? at + " is past the end of this replay" : at + " \u00B7 no replay for this level", 4);
         }
 
         private void LeaveLevel()
@@ -234,6 +297,7 @@ namespace Sync
             Recorder.BaseReplay = r;
             Chart = r != null ? Chart.FromReplay(r) : null;
             ChartPath = path;
+            replayTrack = r != null ? Track.Load(path) : null;
             ResetJudging();
         }
 
@@ -280,6 +344,7 @@ namespace Sync
 
         private void ReportStop()
         {
+            SaveTakeTrack();
             if (Recorder.PendingReplay == null && Recorder.LastSavedPath != null && Recorder.LastSavedPath != lastReportedPath)
             {
                 lastReportedPath = Recorder.LastSavedPath;
@@ -289,8 +354,25 @@ namespace Sync
             else if (Recorder.LastError != null) ShowToast(Recorder.LastError, 8);
         }
 
+        private string lastTrackedPath;
+
+        // Saves the positions behind a new recording next to it.
+        private void SaveTakeTrack()
+        {
+            // A take from a start position was patched into the loaded replay, on that replay's timeline.
+            Track take = unsavedTrack ?? (liveFromStart ? live : replayTrack);
+            if (take != null) take = take.Clone();
+            if (Recorder.PendingReplay != null) { unsavedTrack = take; return; }
+            if (Recorder.LastSavedPath == null || Recorder.LastSavedPath == lastTrackedPath) return;
+            lastTrackedPath = Recorder.LastSavedPath;
+            unsavedTrack = null;
+            if (take == null || take.Count == 0) return;
+            try { take.Save(Recorder.LastSavedPath); } catch (Exception) { }
+        }
+
         private void AfterSave()
         {
+            SaveTakeTrack();
             if (!InLevel) return;
             LoadChartForLevel();
             if (Chart != null) missCursor = Chart.LowerBound(DisplayTick);
@@ -492,7 +574,8 @@ namespace Sync
         // Closing the guide saves an active take.
         public void Shutdown()
         {
-            if (Recorder.State == RecorderState.Recording) Recorder.Stop("guide closed");
+            if (Recorder.State == RecorderState.Recording) { Recorder.Stop("guide closed"); SaveTakeTrack(); }
+            KeepLiveTrack();
         }
 
         public void Dispose()
