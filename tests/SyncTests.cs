@@ -732,6 +732,9 @@ internal static class Program
                 rig.Bridge.View.Write(Protocol.HBuild, 0x00020100u);
                 rig.Pump(); rig.Bridge.Init(); rig.Pump();
                 Check.Equal(480.0, rig.Session.Tps, "tps");
+                Check.True(rig.Session.NeedsGameRestart, "asks for a game restart");
+                rig.Bridge.TakeOver(1002); rig.Pump(2);
+                Check.True(!rig.Session.NeedsGameRestart, "clears once the new mod is loaded");
             }
         });
 

@@ -96,6 +96,7 @@ namespace Sync
 
             DrawTopBar(g, w);
             DrawStatus(g, w, h);
+            DrawRestartBanner(g, lane);
             DrawToast(g, lane);
 
             g.DrawRectangle(borderPen, 0, 0, w - 1, h - 1);
@@ -414,6 +415,16 @@ namespace Sync
             scratch.Color = dot;
             g.FillEllipse(scratch, 7, y + 7, 8, 8);
             g.DrawString(statusText, fontSmall, mutedBrush, 19, y + 3);
+        }
+
+        // Stays up until fixed: with the old mod loaded, start positions can't be detected.
+        private void DrawRestartBanner(Graphics g, Rectangle lane)
+        {
+            if (!session.NeedsGameRestart) return;
+            var rect = new RectangleF(lane.Left + 1, lane.Top, lane.Width - 2, 52);
+            scratch.Color = Color.FromArgb(240, 150, 40, 40);
+            g.FillRectangle(scratch, rect);
+            g.DrawString("Restart Geometry Dash to finish the SYNC update. Start pos won't work until then.", fontSmall, whiteBrush, rect, centeredBoth);
         }
 
         private void DrawToast(Graphics g, Rectangle lane)

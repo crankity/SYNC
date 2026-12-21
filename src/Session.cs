@@ -72,6 +72,8 @@ namespace Sync
         public double Now { get { return now(); } }
 
         public bool Connected { get { return Status == LinkStatus.Connected; } }
+        // The running game still has an older mod loaded: it was updated on disk but GD wasn't restarted.
+        public bool NeedsGameRestart { get { return Connected && !Demo && reader.BridgeBuild < Protocol.FirstBuildWithRealTps; } }
         public bool Practice { get { return (Flags & Protocol.FlagPractice) != 0; } }
         public bool Paused { get { return (Flags & Protocol.FlagPaused) != 0; } }
         public bool Dead { get { return (Flags & Protocol.FlagDead) != 0; } }
