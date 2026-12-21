@@ -21,6 +21,7 @@
 #include <Windows.h>
 
 #include <atomic>
+#include <cmath>
 #include <cstddef>
 #include <cstdint>
 #include <cstring>
@@ -31,9 +32,11 @@ namespace {
 
 constexpr uint32_t kMagic = 0x31474343;   // "CCG1"
 constexpr uint32_t kProtocolVersion = 1;
-constexpr uint32_t kBuildId = 0x00020100; // bridge v2.1.0
+constexpr uint32_t kBuildId = 0x00020200; // bridge v2.2.0
 constexpr uint32_t kSlotCount = 4096;
-constexpr double kTps = 240.0;
+// GD 2.208+ advances m_currentProgress by 2 per 240 Hz physics step (1 per half step),
+// so the frame counter runs at 480 per second.
+constexpr double kTps = 480.0;
 constexpr float kReportInterval = 1.0f / 60.0f;
 
 // Input frames are stamped at max(0, m_currentProgress - 1), the same convention
@@ -58,6 +61,7 @@ enum Flags : uint32_t {
     FlagDead = 4,
     FlagPlatformer = 8,
     FlagActive = 16,
+    FlagAttemptStart = 32,   // a reset that began a new attempt (level start or start pos), not a checkpoint
     FlagPlayerTwo = 64,
 };
 
@@ -112,6 +116,7 @@ uint64_t g_seq = 0;
 PlayLayer* g_activeLayer = nullptr;
 int32_t g_levelId = 0;
 char g_levelName[88] = {};
+uint32_t g_startFrame = 0;         // absolute frame where this attempt began (start position), else 0
 bool g_suppressInputs = false;     // true while resetLevel runs (game-generated releases)
 bool g_lastDown[2] = {false, false};
 
@@ -201,7 +206,23 @@ void publish(uint32_t type, uint32_t frame, uint32_t flags, uint32_t button = 0,
     std::atomic_ref<uint64_t>(g_shm->header.publishedSeq).store(s, std::memory_order_release);
 }
 
-uint32_t frameOf(PlayLayer* pl) { return pl ? pl->m_gameState.m_currentProgress : 0; }
+// Frames are absolute: m_currentProgress restarts at 0 on a start position, so the start
+// position's own time is added back. Checkpoints restore the counter, not this offset.
+uint32_t frameOf(PlayLayer* pl) { return pl ? pl->m_gameState.m_currentProgress + g_startFrame : 0; }
+
+// Where the attempt that just began sits in the full level. GD sets m_levelTime to the start
+// position's time (speed portals included) while resetting; timeForPos is the same calculation.
+uint32_t startFrameFor(PlayLayer* pl) {
+    if (!pl->m_startPosObject || pl->m_isPlatformer) return 0;
+    double seconds = pl->m_gameState.m_levelTime;
+    if (!(seconds > 0.0) && pl->m_player1) {
+        auto* s = pl->m_startPosObject->m_startSettings;
+        seconds = pl->timeForPos(CCPoint{pl->m_player1->getPositionX(), 0.f},
+                                 s ? s->m_targetOrder : 0, s ? s->m_targetChannel : 0, false, 0);
+    }
+    if (!std::isfinite(seconds) || seconds <= 0.0 || seconds > 86400.0) return 0;
+    return static_cast<uint32_t>(std::lround(seconds * kTps));
+}
 
 } // namespace
 
@@ -213,12 +234,14 @@ class $modify(SyncPlayLayer, PlayLayer) {
     // PlayLayer::init lost its useReplay parameter in GD 2.209.
 #if GEODE_COMP_GD_VERSION >= 22090
     bool init(GJGameLevel* level, bool dontCreateObjects) {
+        g_startFrame = 0;
         if (!PlayLayer::init(level, dontCreateObjects)) return false;
         onLevelInit(level);
         return true;
     }
 #else
     bool init(GJGameLevel* level, bool useReplay, bool dontCreateObjects) {
+        g_startFrame = 0;
         if (!PlayLayer::init(level, useReplay, dontCreateObjects)) return false;
         onLevelInit(level);
         return true;
@@ -250,15 +273,18 @@ class $modify(SyncPlayLayer, PlayLayer) {
         PlayLayer::resetLevel();
         g_suppressInputs = false;
         g_lastDown[0] = g_lastDown[1] = false;
+        bool attemptStart = m_gameState.m_currentProgress <= 1;
+        if (attemptStart) g_startFrame = startFrameFor(this);
         if (g_activeLayer != this) return;
-        // Report the restored frame: 0 for a full restart, the checkpoint frame otherwise.
-        publish(EvReset, frameOf(this), flagsFor(this));
+        // Report the restored frame: 0 for a full restart, the start position's frame, or the checkpoint's.
+        publish(EvReset, frameOf(this), flagsFor(this) | (attemptStart ? FlagAttemptStart : 0));
     }
 
     void togglePracticeMode(bool practiceMode) {
         PlayLayer::togglePracticeMode(practiceMode);
         if (g_activeLayer != this) return;
-        publish(EvPracticeChanged, frameOf(this), flagsFor(this));
+        publish(EvPracticeChanged, frameOf(this),
+                flagsFor(this) | (m_gameState.m_currentProgress <= 1 ? FlagAttemptStart : 0));
     }
 
     void levelComplete() {
@@ -297,7 +323,7 @@ class $modify(SyncGameLayer, GJBaseGameLayer) {
             if (g_lastDown[ch] != down) { // drop duplicate consecutive states
                 g_lastDown[ch] = down;
                 uint32_t progress = m_gameState.m_currentProgress;
-                uint32_t frame = progress >= kInputFrameOffset ? progress - kInputFrameOffset : 0;
+                uint32_t frame = (progress >= kInputFrameOffset ? progress - kInputFrameOffset : 0) + g_startFrame;
                 uint32_t flags = flagsFor(g_activeLayer) | (p2 ? FlagPlayerTwo : 0);
                 publish(EvInput, frame, flags, static_cast<uint32_t>(button), down);
             }
