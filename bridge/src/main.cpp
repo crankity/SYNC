@@ -32,7 +32,7 @@ namespace {
 
 constexpr uint32_t kMagic = 0x31474343;   // "CCG1"
 constexpr uint32_t kProtocolVersion = 1;
-constexpr uint32_t kBuildId = 0x00020300; // bridge v2.3.0
+constexpr uint32_t kBuildId = 0x00020400; // bridge v2.4.0
 constexpr uint32_t kSlotCount = 4096;
 // GD 2.208+ advances m_currentProgress by 2 per 240 Hz physics step (1 per half step),
 // so the frame counter runs at 480 per second.
@@ -85,7 +85,7 @@ struct Event {
     double tps;              // 32
     char levelName[80];      // 40
     float x;                 // 120  player one's position along the level
-    uint32_t reserved;       // 124
+    uint32_t stamp;          // 124  low 32 bits of QueryPerformanceCounter when published
 };
 
 struct Shared {
@@ -107,6 +107,7 @@ static_assert(offsetof(Event, down) == 28);
 static_assert(offsetof(Event, tps) == 32);
 static_assert(offsetof(Event, levelName) == 40);
 static_assert(offsetof(Event, x) == 120);
+static_assert(offsetof(Event, stamp) == 124);
 static_assert(offsetof(Shared, slots) == 64);
 static_assert(sizeof(Shared) == 64 + 4096 * 128);
 static_assert(std::atomic_ref<uint64_t>::required_alignment <= 8);
@@ -211,7 +212,9 @@ void publish(uint32_t type, uint32_t frame, uint32_t flags, uint32_t button = 0,
     slot.tps = kTps;
     std::memcpy(slot.levelName, g_levelName, sizeof(slot.levelName));
     slot.x = playerX();
-    slot.reserved = 0;
+    LARGE_INTEGER qpc;
+    QueryPerformanceCounter(&qpc);
+    slot.stamp = static_cast<uint32_t>(qpc.QuadPart);
 
     std::atomic_thread_fence(std::memory_order_release);
     std::atomic_ref<uint64_t>(slot.seq).store(s, std::memory_order_release);
