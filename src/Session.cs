@@ -9,7 +9,9 @@ namespace Sync
     // input to the game.
     internal sealed class Session : IDisposable
     {
-        public const double PerfectMs = 22, GreatMs = 45, GoodMs = 80, MehMs = 120;
+        // Hard jumps in GD survive only a few ms either side, far tighter than osu!mania's windows,
+        // so PERFECT means within two physics steps of the recorded click.
+        public const double PerfectMs = 8.4, GreatMs = 22, GoodMs = 45, MehMs = 120;
         private const double StaleAfter = 0.5;      // seconds without telemetry => game idle (paused/minimized)
         private const double MaxExtrapolate = 0.04; // never run the lane more than 40 ms past the last packet
 

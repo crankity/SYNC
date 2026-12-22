@@ -189,6 +189,16 @@ internal static class Program
         File.WriteAllBytes(path, b);
     }
 
+    private static Judgement JudgeOne(Func<int, string, int[], Replay> tapes, int click)
+    {
+        using (var rig = new Rig())
+        {
+            ReplayStore.Save(tapes(4242, "Test Level", new[] { 667 }), DateTime.Now);
+            rig.Pump(); rig.Bridge.Init(); rig.Bridge.Reset(0); rig.Bridge.State((uint)click); rig.Bridge.Press((uint)click); rig.Pump();
+            return rig.Session.LastJudge;
+        }
+    }
+
     private static void Test(string name, Action body)
     {
         try { body(); passed++; Console.WriteLine("PASS  " + name); }
@@ -840,6 +850,13 @@ internal static class Program
                 rig.Bridge.State(1000, FakeBridge.P | Protocol.FlagPaused); rig.Pump();
                 Check.Equal(rig.Session.DisplayTick, rig.Session.RenderTick, "paused: no lead");
             }
+        });
+
+        Test("PERFECT is tight enough for hard jumps (frames from a real Slaughterhouse session)", () =>
+        {
+            // Recorded click 667. Clicks at 655-659 and 673-681 died, 663-667 got through.
+            foreach (var c in new[] { 663, 665, 667 }) Check.Equal(Judgement.Perfect, JudgeOne(tapes, c), "survived at " + c);
+            foreach (var c in new[] { 655, 657, 659, 673, 675, 681 }) Check.True(JudgeOne(tapes, c) != Judgement.Perfect, "died at " + c);
         });
 
         Test("click timing: measured on isolated notes only, median, clears", () =>

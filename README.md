@@ -122,6 +122,10 @@ This runs the test suite. A fake bridge writes the exact protocol, and the tests
 - buffer overflow, torn slots and duplicate inputs
 - empty takes, save failure and retry, and file validation
 
+## Ratings
+
+PERFECT is within 8 ms of the recorded click, GREAT 22 ms, GOOD 45 ms and MEH 120 ms. The exact error is shown under every rating. Hard jumps can need even more precision than PERFECT, and a recorded click may sit near the edge of what survives.
+
 ## Fair play
 
 SYNC is a practice tool. Leaderboards such as Pointercrate don't allow live input aids ("Live Markers") on submitted records, and hiding a tool you used counts against you. Turn SYNC off, or use *Only show in practice mode*, for any run you plan to submit.

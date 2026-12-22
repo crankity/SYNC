@@ -266,7 +266,7 @@ namespace Sync
             }
             g.Restore(state);
 
-            if (settings.ShowEarlyLate && session.LastJudge != Judgement.Miss && session.LastJudge != Judgement.Perfect)
+            if (settings.ShowEarlyLate && session.LastJudge != Judgement.Miss && Math.Abs(session.LastDeltaMs) >= 1)
             {
                 int key = (int)Math.Round(session.LastDeltaMs);
                 if (key != elKey) { elKey = key; elText = (key < 0 ? "EARLY " : "LATE ") + Math.Abs(key) + "ms"; }
