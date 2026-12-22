@@ -18,7 +18,6 @@ namespace Sync
         private readonly List<int> frames = new List<int>();
         private readonly List<float> xs = new List<float>();
 
-        public bool Estimated;   // not measured from a real run
         public int Count { get { return frames.Count; } }
         public int LastFrame { get { return Count == 0 ? 0 : frames[Count - 1]; } }
 
@@ -69,7 +68,7 @@ namespace Sync
 
         public Track Clone()
         {
-            var t = new Track { Estimated = Estimated };
+            var t = new Track();
             t.frames.AddRange(frames);
             t.xs.AddRange(xs);
             return t;
@@ -81,7 +80,7 @@ namespace Sync
 
         public void Save(string replayPath)
         {
-            var sb = new StringBuilder("SYNC-TRACK 1 ").Append(Estimated ? "estimated" : "measured").Append('\n');
+            var sb = new StringBuilder("SYNC-TRACK 1 measured\n");
             for (int i = 0; i < Count; i++)
                 sb.Append(frames[i].ToString(CultureInfo.InvariantCulture)).Append(' ')
                   .Append(xs[i].ToString("0.###", CultureInfo.InvariantCulture)).Append('\n');
@@ -97,8 +96,8 @@ namespace Sync
                 string path = PathFor(replayPath);
                 if (!File.Exists(path) || new FileInfo(path).Length > ReplayStore.MaxFileBytes) return null;
                 var lines = File.ReadAllLines(path);
-                if (lines.Length < 2 || !lines[0].StartsWith("SYNC-TRACK 1 ", StringComparison.Ordinal)) return null;
-                var t = new Track { Estimated = lines[0].EndsWith("estimated", StringComparison.Ordinal) };
+                if (lines.Length < 2 || lines[0] != "SYNC-TRACK 1 measured") return null;
+                var t = new Track();
                 for (int i = 1; i < lines.Length; i++)
                 {
                     var p = lines[i].Split(' ');

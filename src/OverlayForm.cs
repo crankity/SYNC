@@ -24,7 +24,8 @@ namespace Sync
         private const int HOTKEY_RECORD = 3;
         private CheckBox hideCheck;
         private Label protectionLabel;
-        private Button recordButton;
+        private Button recordButton, timingButton;
+        private Label timingLabel;
         private RecorderState shownRecState = (RecorderState)(-1);
 
         private bool resizing;
@@ -89,6 +90,21 @@ namespace Sync
 
         // ---------------- Render loop ----------------
 
+        // What we draw now is composed at the next refresh and then scanned out over the one after,
+        // so it is seen about 1.5 refreshes later. The lane is drawn that far ahead.
+        private long lastFlush;
+        private double refresh = 1 / 60.0;
+
+        private void MeasureRefresh()
+        {
+            long t = Stopwatch.GetTimestamp();
+            double dt = (t - lastFlush) / (double)Stopwatch.Frequency;
+            lastFlush = t;
+            if (dt < 0.002 || dt > 0.025) return; // hiccup, not a refresh interval
+            refresh += (dt - refresh) * 0.05;
+            session.DisplayLead = 1.5 * refresh;
+        }
+
         // WS_EX_TOOLWINDOW keeps the overlay off the taskbar and out of Alt+Tab.
         protected override CreateParams CreateParams
         {
@@ -128,11 +144,13 @@ namespace Sync
                     recordButton.Text = shownRecState == RecorderState.Recording ? "■ Stop and save"
                         : shownRecState == RecorderState.Armed ? "Disarm recording" : "● Record";
                 }
+                if (settingsPanel.Visible) ShowTiming();
                 if (Visible && WindowState != FormWindowState.Minimized)
                 {
                     lane.Invalidate();
                     lane.Update();
                     if (Native.DwmFlush() != 0) Thread.Sleep(1); // sync to the display refresh
+                    MeasureRefresh();
                 }
                 else Thread.Sleep(30);
             }
@@ -260,7 +278,18 @@ namespace Sync
             flow.Controls.Add(shape);
 
             AddSlider(flow, "Scroll time", 125, 2000, settings.ScrollMs, "ms", delegate(int v) { settings.ScrollMs = v; });
-            AddSlider(flow, "Visual offset", -200, 200, settings.VisualOffsetMs, "ms", delegate(int v) { settings.VisualOffsetMs = v; });
+            var offset = AddSlider(flow, "Visual offset", -200, 200, settings.VisualOffsetMs, "ms", delegate(int v) { settings.VisualOffsetMs = v; });
+
+            // Measured on every level you play, applied to all of them.
+            timingLabel = new Label { AutoSize = true, ForeColor = Muted, Margin = new Padding(0, 4, 0, 0) };
+            flow.Controls.Add(timingLabel);
+            timingButton = MakeButton("Set offset from my clicks");
+            timingButton.Click += delegate
+            {
+                offset.Value = settings.VisualOffsetMs - session.Timing.MedianMs; // late clicks: show cues earlier
+                session.Timing.Clear();
+            };
+            flow.Controls.Add(timingButton);
             AddSlider(flow, "Opacity", 20, 100, settings.OpacityPercent, "%", delegate(int v) { settings.OpacityPercent = v; Opacity = v / 100.0; });
 
             var demo = MakeButton("Demo (start / stop)");
@@ -324,29 +353,25 @@ namespace Sync
 
         private delegate void IntSetter(int v);
 
-        private void AddSlider(FlowLayoutPanel flow, string name, int min, int max, int value, string unit, IntSetter set)
+        private NumberField AddSlider(FlowLayoutPanel flow, string name, int min, int max, int value, string unit, IntSetter set)
         {
-            var label = new Label { AutoSize = true, ForeColor = Muted, Margin = new Padding(0, 8, 0, 0) };
-            var bar = new TrackBar
-            {
-                Minimum = min,
-                Maximum = max,
-                Value = Math.Max(min, Math.Min(max, value)),
-                TickStyle = TickStyle.None,
-                Width = 180,
-                BackColor = Bg,
-                SmallChange = 1,
-                LargeChange = Math.Max(1, (max - min) / 20)
-            };
-            EventHandler update = delegate
-            {
-                label.Text = name + ": " + bar.Value + unit;
-                set(bar.Value);
-            };
-            bar.ValueChanged += update;
-            label.Text = name + ": " + bar.Value + unit;
-            flow.Controls.Add(label);
-            flow.Controls.Add(bar);
+            var f = new NumberField(name, min, max, value, unit, v => set(v));
+            flow.Controls.Add(f);
+            return f;
+        }
+
+        private int shownTiming = -1;
+
+        private void ShowTiming()
+        {
+            var s = session.Timing;
+            int key = s.Total * 2 + (s.Ready ? 1 : 0);
+            if (key == shownTiming) return;
+            shownTiming = key;
+            int ms = s.MedianMs;
+            timingLabel.Text = !s.Ready ? "Your clicks: need " + (TimingStats.Needed - s.Count) + " more to measure"
+                : ms == 0 ? "Your clicks: right on time" : "Your clicks: " + Math.Abs(ms) + " ms " + (ms > 0 ? "late" : "early");
+            timingButton.Enabled = s.Ready && ms != 0;
         }
 
         private static Button MakeButton(string text)

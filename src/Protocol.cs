@@ -17,7 +17,7 @@ namespace Sync
 
         // Event offsets
         public const int ESeq = 0, EType = 8, EFrame = 12, ELevelId = 16, EFlags = 20, EButton = 24,
-            EDown = 28, ETps = 32, ELevelName = 40, LevelNameSize = 80, EX = 120;
+            EDown = 28, ETps = 32, ELevelName = 40, LevelNameSize = 80, EX = 120, EStamp = 124;
 
         public const uint FlagPractice = 1, FlagPaused = 2, FlagDead = 4, FlagPlatformer = 8,
             FlagActive = 16, FlagAttemptStart = 32, FlagPlayerTwo = 64;
@@ -28,8 +28,10 @@ namespace Sync
         // Bridges before v2.2.0 sent the same counter but labelled it 240 TPS.
         public const uint FirstBuildWithRealTps = 0x00020200;
 
-        // The bridge this app ships; it added the player's position.
-        public const uint CurrentBuild = 0x00020300;
+        public const uint FirstBuildWithX = 0x00020300;
+
+        // The bridge this app ships; it added publish timestamps.
+        public const uint CurrentBuild = 0x00020400;
 
         public const uint JumpButton = 1;
 
@@ -60,6 +62,7 @@ namespace Sync
         public uint Button;
         public bool Down;
         public double Tps;
+        public double Age;         // seconds between the game publishing this and SYNC reading it
         public bool HasX;
         public float X;            // player position along the level
         public string LevelName;   // cached string from the reader (no per-event allocation)

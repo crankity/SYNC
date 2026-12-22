@@ -31,6 +31,10 @@ namespace Sync
         private double nextRetry;
         private double nextPidCheck;
 
+        // The clock behind the bridge's timestamps (replaceable in tests).
+        public Func<uint> StampNow = () => unchecked((uint)Stopwatch.GetTimestamp());
+        public double StampFrequency = Stopwatch.Frequency;
+
         public LinkStatus Status { get; private set; }
         public int GamePid { get { return pid; } }
         public uint BridgeBuild { get; private set; }
@@ -164,8 +168,13 @@ namespace Sync
                 Down = BitConverter.ToUInt32(slotBuf, Protocol.EDown) != 0,
                 Tps = BridgeBuild < Protocol.FirstBuildWithRealTps ? Protocol.NativeTps : BitConverter.ToDouble(slotBuf, Protocol.ETps)
             };
-            e.HasX = BridgeBuild >= Protocol.CurrentBuild;
+            e.HasX = BridgeBuild >= Protocol.FirstBuildWithX;
             if (e.HasX) e.X = BitConverter.ToSingle(slotBuf, Protocol.EX);
+            if (BridgeBuild >= Protocol.CurrentBuild)
+            {
+                double age = unchecked(StampNow() - BitConverter.ToUInt32(slotBuf, Protocol.EStamp)) / StampFrequency;
+                if (age < 0.25) e.Age = age;
+            }
             UpdateName();
             e.LevelName = LevelName;
             return e;

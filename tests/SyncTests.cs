@@ -23,6 +23,7 @@ internal sealed class FakeBridge : IDisposable
     public readonly MemoryMappedViewAccessor View;
     public ulong Seq;
     public uint Build = Protocol.CurrentBuild;
+    public Func<uint> StampAt = () => 0;
     public Func<uint, float> XAt = f => 0f;   // position reported for a frame
     public int LevelId = 4242;
     public string LevelName = "Test Level";
@@ -67,6 +68,7 @@ internal sealed class FakeBridge : IDisposable
         Array.Copy(nb, name, Math.Min(nb.Length, name.Length - 1));
         View.WriteArray(off + Protocol.ELevelName, name, 0, name.Length);
         View.Write(off + Protocol.EX, XAt(frame));
+        View.Write(off + Protocol.EStamp, StampAt());
         Thread.MemoryBarrier();
         View.Write(off + Protocol.ESeq, s);
         View.Write(Protocol.HPublishedSeq, s);
@@ -97,6 +99,7 @@ internal sealed class Rig : IDisposable
     public FakeBridge Bridge;
     public readonly Session Session;
     public readonly string Dir;
+    public readonly BridgeReader Reader;
 
     public Rig(bool startBridge = true)
     {
@@ -104,7 +107,8 @@ internal sealed class Rig : IDisposable
         Directory.CreateDirectory(Dir);
         ReplayStore.Dir = Dir;
         if (startBridge) Bridge = new FakeBridge(Name, 1001);
-        var reader = new BridgeReader(Name, p => Alive.Contains(p), Clock.Now);
+        var reader = new BridgeReader(Name, p => Alive.Contains(p), Clock.Now) { StampNow = () => 0 };
+        Reader = reader;
         Session = new Session(new Settings(), reader, Clock.Now);
     }
 
@@ -779,9 +783,9 @@ internal static class Program
             }
         });
 
-        Test("position lookup: repeats, gaps, estimates and save/load", () =>
+        Test("position lookup: repeats, gaps and save/load", () =>
         {
-            var t = new Track { Estimated = true };
+            var t = new Track();
             t.Add(0, 0); t.Add(8, 4); t.Add(16, 0); t.Add(24, 4);   // same spot three times
             t.Add(5000, 900);                                       // lone point
             int f;
@@ -790,8 +794,86 @@ internal static class Program
             Check.True(t.TryFind(901, 4970, out f) && f == 5000, "lone point matches exactly there");
             Check.True(!t.TryFind(900, 1000, out f), "not from far away");
             string p = Path.Combine(Path.GetTempPath(), "sync-track-" + Guid.NewGuid().ToString("N"));
-            try { t.Save(p); t.Save(p); var b = Track.Load(p); Check.True(b.Estimated && b.Count == t.Count && b.LastFrame == 5000, "round trip"); }
+            try { t.Save(p); t.Save(p); var b = Track.Load(p); Check.True(b.Count == t.Count && b.LastFrame == 5000, "round trip"); }
             finally { File.Delete(Track.PathFor(p)); }
+        });
+
+        // ---------- delay ----------
+        Test("lane tracks the game without delay, whatever the packet and refresh phase", () =>
+        {
+            foreach (bool stamped in new[] { false, true })
+            using (var rig = new Rig())
+            {
+                Func<uint> clock = () => unchecked((uint)(long)(rig.Clock.T * 1e7));
+                rig.Reader.StampNow = clock; rig.Reader.StampFrequency = 1e7;
+                rig.Pump();
+                rig.Bridge.StampAt = stamped ? clock : (() => unchecked(clock() - 9000000u)); // too old: ignored
+                rig.Bridge.Init(); rig.Bridge.Reset(0); rig.Pump();
+                double t0 = rig.Clock.T, nextPacket = t0, nextDraw = t0, sum = 0, worst = 0; int n = 0;
+                while (rig.Clock.T < t0 + 5)
+                {
+                    if (nextPacket <= nextDraw)
+                    {
+                        rig.Clock.T = nextPacket;
+                        rig.Bridge.State((uint)((nextPacket - t0) * 480 / 2) * 2);  // 240 Hz physics steps
+                        nextPacket += 0.0170;   // as measured in the real game
+                    }
+                    else
+                    {
+                        rig.Clock.T = nextDraw; rig.Session.Update(); nextDraw += 1 / 164.0;
+                        double lagMs = (rig.Clock.T - t0) * 1000 - rig.Session.DisplayTick / 0.48;
+                        if (rig.Clock.T > t0 + 0.5) { sum += lagMs; n++; worst = Math.Max(worst, Math.Abs(lagMs)); }
+                    }
+                }
+                Console.WriteLine("      " + (stamped ? "new" : "old") + ": lane behind the game by " + (sum / n).ToString("0.0") + " ms on average, worst " + worst.ToString("0.0"));
+                if (stamped) Check.True(Math.Abs(sum / n) < 2.2 && worst < 5, "within one physics step");
+            }
+        });
+
+        Test("cues are drawn ahead by the screen delay while playing, not while paused", () =>
+        {
+            using (var rig = new Rig())
+            {
+                rig.Session.DisplayLead = 0.010;
+                rig.Pump(); rig.Bridge.Init(); rig.Bridge.State(1000); rig.Pump();
+                Check.True(Math.Abs(rig.Session.RenderTick - rig.Session.DisplayTick - 4.8) < 0.001, "10 ms ahead");
+                rig.Bridge.State(1000, FakeBridge.P | Protocol.FlagPaused); rig.Pump();
+                Check.Equal(rig.Session.DisplayTick, rig.Session.RenderTick, "paused: no lead");
+            }
+        });
+
+        Test("click timing: measured on isolated notes only, median, clears", () =>
+        {
+            using (var rig = new Rig())
+            {
+                var notes = new List<int>(); for (int i = 0; i < 12; i++) notes.Add(1001 + i * 400);
+                notes.Add(6001); notes.Add(6061);                         // too close together to tell apart
+                ReplayStore.Save(tapes(4242, "Test Level", notes.ToArray()), DateTime.Now);
+                rig.Pump(); rig.Bridge.Init(); rig.Bridge.Reset(0); rig.Pump();
+                foreach (int f in notes) { rig.Bridge.State((uint)f); rig.Bridge.Press((uint)f + 6); rig.Bridge.Release((uint)f + 16); rig.Pump(); }
+                Check.Equal(12, rig.Session.Timing.Count, "isolated notes counted");
+                Check.True(rig.Session.Timing.Ready, "enough to measure");
+                Check.Equal(13, rig.Session.Timing.MedianMs, "6 frames late = 12.5 ms");
+                rig.Session.Timing.Clear();
+                Check.True(!rig.Session.Timing.Ready, "cleared");
+            }
+        });
+
+        Test("number boxes: typing, limits, units and slider stay in step", () =>
+        {
+            int got = -1;
+            using (var f = new NumberField("Scroll time", 125, 2000, 775, "ms", v => got = v))
+            {
+                Check.Equal("775", f.Box.Text, "initial text");
+                f.Box.Text = "9"; Check.Equal(-1, got, "half-typed value not applied");
+                f.Box.Text = "900"; Check.Equal(900, got, "applied while typing"); Check.Equal(900, f.Bar.Value, "slider follows");
+                f.Box.Text = "5000"; Check.Equal(900, got, "out of range waits"); f.Commit();
+                Check.Equal(2000, got, "limited on Enter"); Check.Equal("2000", f.Box.Text, "text corrected");
+                f.Box.Text = "abc"; f.Commit(); Check.Equal("2000", f.Box.Text, "nonsense reverts");
+                f.Box.Text = " 640 ms"; f.Commit(); Check.Equal(640, got, "units allowed"); Check.Equal("640", f.Box.Text, "tidied");
+                f.Bar.Value = 300; Check.Equal("300", f.Box.Text, "text follows the slider"); Check.Equal(300, got, "slider applies");
+            }
+            using (var f = new NumberField("Visual offset", -200, 200, 1, "ms", v => got = v)) { f.Box.Text = "-15"; Check.Equal(-15, got, "negative"); }
         });
 
         // ---------- frame rate ----------

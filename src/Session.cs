@@ -32,6 +32,10 @@ namespace Sync
         // Timeline
         public double DisplayTick;
         public double Tps = Protocol.NativeTps;
+        public double DisplayLead;      // seconds until a frame drawn now is actually seen (set by the window)
+
+        // Where to draw: the moment the picture reaches the screen, not the moment it is drawn.
+        public double RenderTick { get { return DisplayTick + (Demo || (active && !Completed && !GameIdle) ? DisplayLead * Tps : 0); } }
         public int StartFrame { get; private set; }   // where the current attempt began (start position)
         private double lastFrame, lastFrameAt, lastEventAt;
         private bool active, snapNext;
@@ -41,6 +45,7 @@ namespace Sync
         private Track live = new Track();        // positions of the current run
         private bool liveFromStart;              // 'live' began at the level start, so its frames are true
         private int rawStart, frameOffset;       // bridge's start frame, and what to add to its frames
+        private bool aligned;                    // the start position was found in replayTrack
         private bool calibrate;                  // attached mid-attempt: align on the next position
         private Track unsavedTrack;              // belongs to a take whose saving failed
 
@@ -211,17 +216,16 @@ namespace Sync
 
         private int OffsetFor(BridgeEvent e)
         {
-            int f;
-            return replayTrack != null && e.HasX && replayTrack.TryFind(e.X, (int)e.Frame, out f) ? f - (int)e.Frame : 0;
+            int f = 0;
+            aligned = replayTrack != null && e.HasX && replayTrack.TryFind(e.X, (int)e.Frame, out f);
+            return aligned ? f - (int)e.Frame : 0;
         }
 
         // A run from the level start teaches positions to a replay that has none, or only part.
         private void KeepLiveTrack()
         {
             if (!liveFromStart || live.Count < 30 || Chart == null || ChartPath == null) return;
-            if (replayTrack != null && !replayTrack.Estimated && replayTrack.LastFrame >= live.LastFrame) return;
-            // An estimate may reach further than this run; keep it until the run covers it.
-            if (replayTrack != null && replayTrack.Estimated && replayTrack.LastFrame > live.LastFrame) return;
+            if (replayTrack != null && replayTrack.LastFrame >= live.LastFrame) return;
             replayTrack = live.Clone();
             try { replayTrack.Save(ChartPath); } catch (Exception) { }
         }
@@ -231,7 +235,7 @@ namespace Sync
             Flags = e.Flags;
             if (e.Tps > 1) Tps = e.Tps;
             lastFrame = e.Frame;
-            lastFrameAt = now();
+            lastFrameAt = now() - e.Age;
             active = e.Active;
             if (snap) snapNext = true;
         }
@@ -273,7 +277,7 @@ namespace Sync
             string at = "Start pos at " + (int)(sec / 60) + ":" + (sec % 60).ToString("00.0");
             int left = Chart == null ? 0 : Chart.Notes.Count - Chart.LowerBound(frame);
             ShowToast(left > 0 ? at + " \u00B7 " + left + " clicks from here"
-                    + (replayTrack == null ? "\nTiming is approximate until you play once from the level start" : "")
+                    + (!aligned ? "\nTiming is approximate until you play once from the level start" : "")
                 : Chart != null ? at + " is past the end of this replay" : at + " \u00B7 no replay for this level", 4);
         }
 
@@ -432,12 +436,24 @@ namespace Sync
             double deltaMs = (frame - best.Tick) / Tps * 1000.0;
             double a = Math.Abs(deltaMs);
             SetJudge(best, a <= PerfectMs ? Judgement.Perfect : a <= GreatMs ? Judgement.Great : a <= GoodMs ? Judgement.Good : Judgement.Meh);
+            if (IsIsolated(best)) Timing.Add(deltaMs);
             Combo++;
             if (Combo > MaxCombo) MaxCombo = Combo;
             LastJudge = best.Judge;
             LastDeltaMs = deltaMs;
             LastJudgeAt = now();
         }
+
+        // In fast click patterns it is unclear which note a click was meant for, so timing is
+        // measured only on notes with nothing else inside the hit window.
+        private bool IsIsolated(Note n)
+        {
+            int i = Chart.LowerBound(n.Tick), gap = WindowTicks * 2;
+            return (i == 0 || n.Tick - Chart.Notes[i - 1].Tick > gap)
+                && (i + 1 >= Chart.Notes.Count || Chart.Notes[i + 1].Tick - n.Tick > gap);
+        }
+
+        public readonly TimingStats Timing = new TimingStats();
 
         // Advances a cursor; amortised O(1) per frame instead of scanning the chart.
         private void MarkMisses()

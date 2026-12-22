@@ -67,6 +67,10 @@ SYNC detects start positions by itself. When an attempt begins at one, the lane 
 - **Recording from a start position** replaces only the part you played and keeps the rest of the replay.
 - Platformer levels aren't supported, because they have no fixed timeline.
 
+## Delay
+
+The lane is drawn for the moment you will see it. The bridge timestamps every event, so SYNC knows how old each one is, and SYNC draws about 1.5 screen refreshes ahead (9 ms at 164 Hz), measured from your own screen. What remains, such as your mouse, keyboard and reaction, is what *Set offset from my clicks* is for.
+
 ## Install
 
 SYNC is a single file, `SYNC.exe`, and needs Windows 10 2004+ or Windows 11. Install [Geode](https://geode-sdk.org) first, then:
@@ -82,6 +86,8 @@ Pass `--no-install` to skip the check.
 
 - **⚙** (top right): settings. Record/Stop, Retry save, capture protection, always on top, practice-only mode, scroll speed, visual offset, opacity, demo, and the replays folder.
 - **Ctrl+Shift+R**: arm or stop recording.
+- **Scroll time, Visual offset, Opacity** (⚙): drag the slider or type a number. Negative visual offsets show cues earlier.
+- **Set offset from my clicks** (⚙): SYNC measures how early or late you click on notes that stand alone, on any level. After 10 of them, this button sets the visual offset to match, for every level.
 - **Shape** (⚙): switches the notes and receptor between **Circle**, **Arrow** (up arrows falling into an arrow outline) and **Line** (flat bars falling onto a hit line across the lane, like osu!mania). It's saved between launches. `--shape=circle|arrow|line` overrides it at launch.
 - SYNC doesn't appear on the taskbar or in Alt+Tab. Use **Ctrl+Shift+H** to bring it back, or **✕** to quit.
 - With *Always on top* on, SYNC re-asserts itself above other windows four times a second, so a game going fullscreen doesn't bury it. It doesn't steal focus while doing this. This works with Geometry Dash's borderless or windowed fullscreen. True exclusive fullscreen can't be covered by any normal window.

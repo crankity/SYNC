@@ -83,7 +83,7 @@ namespace Sync
             float cx = w / 2f;
             float receptorY = lane.Bottom - r - 16;
             float spawnY = lane.Top - r;
-            double cur = session.DisplayTick - settings.VisualOffsetMs / 1000.0 * tps;
+            double cur = session.RenderTick - settings.VisualOffsetMs / 1000.0 * tps;
 
             g.SetClip(lane);
             DrawNotes(g, lane, cx, r, receptorY, spawnY, cur, tps);
@@ -424,7 +424,7 @@ namespace Sync
             var rect = new RectangleF(lane.Left + 1, lane.Top, lane.Width - 2, 52);
             scratch.Color = Color.FromArgb(240, 150, 40, 40);
             g.FillRectangle(scratch, rect);
-            g.DrawString("Restart Geometry Dash to finish the SYNC update. Start pos won't work until then.", fontSmall, whiteBrush, rect, centeredBoth);
+            g.DrawString("Restart Geometry Dash to finish the SYNC update. Timing is off until then.", fontSmall, whiteBrush, rect, centeredBoth);
         }
 
         private void DrawToast(Graphics g, Rectangle lane)
